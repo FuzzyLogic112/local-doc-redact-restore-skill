@@ -29,6 +29,10 @@ import argparse
 import csv
 import dataclasses
 import datetime
+import difflib
+import secrets
+import stat
+import tempfile
 import hashlib
 import io
 import json
@@ -43,10 +47,10 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 
-SCHEMA_VERSION = "1.0"
-PLACEHOLDER_RE = re.compile(r"\[\[([A-Z_]+_\d{2,4})\]\]")
+SCHEMA_VERSION = "2.0"
+PLACEHOLDER_RE = re.compile(r"\[\[([A-Z_]+_\d{2,})\]\]")
 FUZZY_PLACEHOLDER_RE = re.compile(
-    r"(?:\[\[|\[|【)\s*([A-Za-z_]+)[ _-]?(\d{1,4})\s*(?:\]\]|\]|】)"
+    r"(?:\[\[|\[|【)\s*([A-Za-z_]+)[ _-]?(\d+)\s*(?:\]\]|\]|】)"
 )
 
 TEXT_EXTENSIONS = {
@@ -134,6 +138,8 @@ EN_COMPANY_RE = re.compile(
 
 # Structured PII & Secret regexes
 SECRET_PATTERNS: List[re.Pattern] = [
+    re.compile(r"(?i)\b(?:pin|otp|verification[_ -]?code)\s*[:=]\s*['\"]?(\d{4,12})\b"),
+    re.compile(r"(?:密码|口令|验证码)\s*[:：=]\s*['\"]?([^\s'\"\[\],;；]{1,80})"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{16,4096}?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
     re.compile(r"\b(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_\-]{20,})\b"),
     re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
@@ -252,27 +258,8 @@ def validate_us_ssn(value: str) -> bool:
 
 
 def mask_preview(raw: str, category: str) -> str:
-    """Produce a strictly safe masked preview for audit reports (NEVER exposes raw PII)."""
-    s = raw.strip()
-    if not s:
-        return "***"
-    if category == "SECRET":
-        if len(s) <= 8:
-            return "***"
-        return f"{s[:4]}***({len(s)} chars)"
-    if category == "EMAIL" and "@" in s:
-        local, domain = s.split("@", 1)
-        head = local[:2] if len(local) >= 2 else local[:1]
-        return f"{head}***@{domain}"
-    if category in {"PHONE", "ID_CARD", "BANK_CARD", "USCC", "SSN"}:
-        if len(s) <= 6:
-            return "***"
-        return f"{s[:3]}{'*' * max(3, len(s) - 6)}{s[-3:]}"
-    if len(s) <= 2:
-        return s[0] + "*"
-    if len(s) <= 5:
-        return s[0] + "*" * (len(s) - 1)
-    return f"{s[:2]}***{s[-2:]}"
+    """No value fragments, domains, or suffixes are exposed in a report."""
+    return "***"
 
 
 def detect_text_encoding(raw_bytes: bytes) -> str:
@@ -285,7 +272,7 @@ def detect_text_encoding(raw_bytes: bytes) -> str:
             return enc
         except UnicodeDecodeError:
             continue
-    return "utf-8"
+    raise ValueError("Unrecognized or damaged text encoding; refusing lossy replacement.")
 
 
 class RedactionVault:
@@ -293,6 +280,7 @@ class RedactionVault:
 
     def __init__(self, vault_path: Optional[Path] = None) -> None:
         self.vault_path = vault_path
+        self.namespace = "S" + "".join(secrets.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ") for _ in range(16))
         self.created_at_utc: str = utc_now_iso()
         self.value_to_token: Dict[str, str] = {}
         self.token_to_value: Dict[str, str] = {}
@@ -304,16 +292,16 @@ class RedactionVault:
         clean = raw_value.strip()
         if not clean:
             return raw_value
-        # Never double-redact an existing placeholder token
-        if PLACEHOLDER_RE.fullmatch(clean):
-            return clean
+        # Literal source placeholders are encoded into the current session, never reused.
+        if FUZZY_PLACEHOLDER_RE.fullmatch(clean):
+            category = "LITERAL"
         existing = self.value_to_token.get(clean)
         if existing:
             return existing
-        cat = re.sub(r"[^A-Z0-9_]", "_", category.upper()).strip("_") or "CUSTOM"
+        cat = re.sub(r"[^A-Z_]", "_", category.upper()).strip("_") or "CUSTOM"
         count = self.category_counters.get(cat, 0) + 1
         self.category_counters[cat] = count
-        token = f"[[{cat}_{count:02d}]]"
+        token = f"[[{self.namespace}_{cat}_{count:02d}]]"
         self.value_to_token[clean] = token
         self.token_to_value[token] = clean
         self.token_to_category[token] = cat
@@ -327,6 +315,7 @@ class RedactionVault:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "schema_version": SCHEMA_VERSION,
+            "namespace": self.namespace,
             "LOCAL_ONLY_DO_NOT_SHARE": True,
             "warning": "Contains raw sensitive values. Keep strictly local; NEVER upload to an LLM or commit to Git.",
             "created_at_utc": self.created_at_utc,
@@ -346,7 +335,8 @@ class RedactionVault:
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        with path.open("x", encoding="utf-8") as fh:
+            fh.write(json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n")
         self.vault_path = path
 
     @classmethod
@@ -354,16 +344,23 @@ class RedactionVault:
         if not path.is_file():
             raise FileNotFoundError(f"Vault file not found: {path}")
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or "entries" not in data:
-            raise ValueError("Invalid vault JSON format: missing 'entries'.")
+        if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+            raise ValueError("Unsupported vault version; retain the original vault and its matching engine.")
+        namespace = data.get("namespace", "")
+        if not re.fullmatch(r"S[A-Z]{16}", namespace):
+            raise ValueError("Invalid vault identity.")
         vault = cls(vault_path=path)
+        vault.namespace = namespace
         vault.created_at_utc = str(data.get("created_at_utc", utc_now_iso()))
         vault.category_counters = {k: int(v) for k, v in data.get("category_counters", {}).items()}
         vault.file_records = list(data.get("files", []))
         for item in data["entries"]:
-            tok = str(item["token"])
-            cat = str(item["category"])
-            val = str(item["raw_value"])
+            tok, cat, val = item["token"], item["category"], item["raw_value"]
+            match = re.fullmatch(r"\[\[" + namespace + r"_([A-Z_]+)_(\d{2,})\]\]", tok)
+            if (not match or cat != match[1] or not isinstance(val, str) or not val
+                    or tok in vault.token_to_value or val in vault.value_to_token
+                    or vault.category_counters.get(cat, 0) < int(match[2])):
+                raise ValueError("Invalid vault mapping.")
             vault.token_to_value[tok] = val
             vault.value_to_token[val] = tok
             vault.token_to_category[tok] = cat
@@ -466,6 +463,8 @@ def apply_redaction_to_text(
     if not text:
         return text, {}
 
+    for literal in FUZZY_PLACEHOLDER_RE.finditer(text):
+        vault.get_or_create_token(literal.group(0), "LITERAL")
     # Discover new entities in this text
     for raw_val, cat in find_entities_in_text(text, mode=mode, strict=strict):
         vault.get_or_create_token(raw_val, cat)
@@ -526,6 +525,8 @@ def apply_restore_to_text(
             mangled_tokens.append({"found": full, "canonical": matched_canonical})
             if fix_mangled:
                 return matched_canonical
+        elif not matched_canonical and re.match(r"S[A-Z]{16}_", cat_part):
+            unknown_tokens.append(f"[[{cat_part}_{int(num_part):02d}]]")
         return full
 
     working = FUZZY_PLACEHOLDER_RE.sub(_inspect_fuzzy, working)
@@ -541,7 +542,8 @@ def apply_restore_to_text(
         return full
 
     restored = PLACEHOLDER_RE.sub(_sub_exact, working)
-    leftover = sorted(set(PLACEHOLDER_RE.findall(restored)))
+    # Do not reclassify original literal placeholders restored in the substitution.
+    leftover = sorted(set(PLACEHOLDER_RE.findall(PLACEHOLDER_RE.sub(lambda m: "" if m.group(0) in vault.token_to_value else m.group(0), working))))
     return restored, {
         "restored_counts": restored_counts,
         "unknown_tokens": sorted(set(unknown_tokens)),
@@ -557,10 +559,12 @@ def residual_audit_text(
     strict: bool = False,
 ) -> Dict[str, Any]:
     """Second-pass audit verifying zero vault values or detectable PII remain."""
+    # Generated placeholders contain a nonce, not the original data.
+    inspect_text = PLACEHOLDER_RE.sub("", text)
     leaked_vault_entries: List[Dict[str, str]] = []
     if vault is not None:
         for raw, tok in vault.value_to_token.items():
-            if raw and raw in text:
+            if raw and raw in inspect_text:
                 cat = vault.token_to_category[tok]
                 leaked_vault_entries.append(
                     {"token": tok, "category": cat, "masked_preview": mask_preview(raw, cat)}
@@ -594,9 +598,9 @@ def seed_vault_from_csv(path: Path, vault: RedactionVault) -> Tuple[str, List[st
     """Pre-scan CSV columns matching known PII headers to seed cross-file entity vault."""
     raw_bytes = path.read_bytes()
     enc = detect_text_encoding(raw_bytes)
-    text = raw_bytes.decode(enc, errors="replace")
+    text = raw_bytes.decode(enc, errors="strict")
     delim = "\t" if path.suffix.lower() == ".tsv" else ","
-    reader = csv.reader(io.StringIO(text), delimiter=delim)
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delim, strict=True)
     rows = list(reader)
     seeded_cols: List[str] = []
     if not rows:
@@ -613,7 +617,7 @@ def seed_vault_from_csv(path: Path, vault: RedactionVault) -> Tuple[str, List[st
         for idx, cat in col_categories.items():
             if idx < len(row):
                 cell = row[idx].strip()
-                if len(cell) >= 2 and not PLACEHOLDER_RE.fullmatch(cell):
+                if len(cell) >= 1:
                     vault.get_or_create_token(cell, cat)
     return enc, seeded_cols
 
@@ -627,26 +631,23 @@ def redact_csv_file(
 ) -> Dict[str, Any]:
     raw_bytes = src.read_bytes()
     enc = detect_text_encoding(raw_bytes)
-    text = raw_bytes.decode(enc, errors="replace")
+    text = raw_bytes.decode(enc, errors="strict")
     delim = "\t" if src.suffix.lower() == ".tsv" else ","
-    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim, strict=True))
     hit_totals: Dict[str, int] = {}
     out_rows: List[List[str]] = []
 
     for r_idx, row in enumerate(rows):
         new_row: List[str] = []
         for cell in row:
-            if r_idx == 0:
-                new_row.append(cell)
-            else:
-                red_cell, hits = apply_redaction_to_text(cell, vault, mode=mode, strict=strict)
-                for k, v in hits.items():
-                    hit_totals[k] = hit_totals.get(k, 0) + v
-                new_row.append(red_cell)
+            red_cell, hits = apply_redaction_to_text(cell, vault, mode=mode, strict=strict)
+            for k, v in hits.items():
+                hit_totals[k] = hit_totals.get(k, 0) + v
+            new_row.append(red_cell)
         out_rows.append(new_row)
 
     buf = io.StringIO()
-    writer = csv.writer(buf, delimiter=delim, lineterminator="\n")
+    writer = csv.writer(buf, delimiter=delim, lineterminator="\r\n")
     writer.writerows(out_rows)
     out_text = buf.getvalue()
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -670,15 +671,88 @@ def restore_csv_file(
 ) -> Dict[str, Any]:
     raw_bytes = src.read_bytes()
     enc = detect_text_encoding(raw_bytes)
-    text = raw_bytes.decode(enc, errors="replace")
-    restored, stats = apply_restore_to_text(text, vault, fix_mangled=fix_mangled)
+    text = raw_bytes.decode(enc, errors="strict")
+    delim = "\t" if src.suffix.lower() == ".tsv" else ","
+    rows = csv.reader(io.StringIO(text, newline=""), delimiter=delim, strict=True)
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, delimiter=delim, lineterminator="\r\n")
+    stats = {"restored_counts": {}, "unknown_tokens": [], "mangled_tokens": [], "leftover_placeholders": []}
+    for row in rows:
+        values = []
+        for field in row:
+            restored, st = apply_restore_to_text(field, vault, fix_mangled=fix_mangled)
+            values.append(restored)
+            for key, n in st["restored_counts"].items():
+                stats["restored_counts"][key] = stats["restored_counts"].get(key, 0) + n
+            for key in ("unknown_tokens", "mangled_tokens", "leftover_placeholders"):
+                stats[key].extend(st[key])
+        writer.writerow(values)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_bytes(restored.encode("utf-8"))
+    dst.write_bytes(buf.getvalue().encode("utf-8"))
     return stats
 
 
 def _local_tag(tag: str) -> str:
+    if not isinstance(tag, str):
+        return ""
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _parse_office_xml(raw):
+    if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+        raise ValueError("DTD is unsupported.")
+    prefixes = {}
+    for _, pair in ET.iterparse(io.BytesIO(raw), events=("start-ns",)):
+        prefix, uri = pair
+        if prefix in prefixes and prefixes[prefix] != uri:
+            raise ValueError("Nested namespace rebinding requires manual review.")
+        prefixes[prefix] = uri
+        if not re.fullmatch(r"ns\d+", prefix) and prefix != "xml":
+            ET.register_namespace(prefix, uri)
+    root = ET.fromstring(raw, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True)))
+    return root, prefixes
+
+
+def _serialize_office_xml(root, prefixes):
+    # ElementTree drops unused namespace declarations; MC/QName-valued
+    # attributes may still reference these. Reintroduce their declarations.
+    raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    declarations = dict(pair for _, pair in ET.iterparse(io.BytesIO(raw), events=("start-ns",)))
+    for name, uri in prefixes.items():
+        if name == "xml":
+            continue
+        if name in declarations and declarations[name] != uri:
+            raise ValueError("Namespace collision requires manual review.")
+        if name and name not in declarations:
+            root.set("xmlns:" + name, uri)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _replace_nodes(nodes, transformed):
+    original = "".join(n.text or "" for n in nodes)
+    if original == transformed or not nodes:
+        return
+    starts = []
+    pos = 0
+    for node in nodes:
+        starts.append((pos, pos + len(node.text or "")))
+        pos = starts[-1][1]
+    if len(original) > 20000 or len(transformed) > 50000:
+        raise ValueError("Oversized XML text span requires manual review.")
+    assigned = [[] for _ in nodes]
+    for op, i, j, u, v in difflib.SequenceMatcher(a=original, b=transformed, autojunk=False).get_opcodes():
+        if op == "equal":
+            for k, (lo, hi) in enumerate(starts):
+                a, b = max(i, lo), min(j, hi)
+                if a < b:
+                    assigned[k].append(original[a:b])
+        elif op in ("replace", "insert"):
+            k = next((k for k, (lo, hi) in enumerate(starts) if lo <= i < hi), len(nodes)-1)
+            assigned[k].append(transformed[u:v])
+    for n, values in zip(nodes, assigned):
+        n.text = "".join(values)
+        if n.text and (n.text.startswith(" ") or n.text.endswith(" ")):
+            n.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
 
 
 def _transform_docx_xml_bytes(
@@ -699,7 +773,7 @@ def _transform_docx_xml_bytes(
     for prefix, uri in ns_pairs:
         ET.register_namespace(prefix, uri)
 
-    root = ET.fromstring(xml_bytes)
+    root, prefixes = _parse_office_xml(xml_bytes)
     collected_after: List[str] = []
 
     # Process every paragraph <w:p> across body, tables, headers, footers, textboxes
@@ -707,36 +781,54 @@ def _transform_docx_xml_bytes(
     if paragraphs:
         for p in paragraphs:
             # Find direct/nested <w:t> belonging to THIS paragraph (skip nested tables' own <w:p>)
-            t_nodes: List[ET.Element] = []
-            _collect_paragraph_t_nodes(p, t_nodes)
-            if not t_nodes:
-                continue
-            combined = "".join((node.text or "") for node in t_nodes)
-            if not combined:
-                continue
-            transformed = transform_fn(combined)
-            collected_after.append(transformed)
-            if transformed != combined:
-                # Place full transformed string in first <w:t> and clear trailing split fragments
-                t_nodes[0].text = transformed
-                t_nodes[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-                for extra in t_nodes[1:]:
-                    extra.text = ""
+            for t_nodes in _paragraph_groups(p):
+                combined = "".join((node.text or "") for node in t_nodes)
+                if not combined:
+                    continue
+                transformed = transform_fn(combined)
+                collected_after.append(transformed)
+                _replace_nodes(t_nodes, transformed)
     else:
         # Fallback for metadata XML (docProps/core.xml)
         for el in root.iter():
             if el.text and el.text.strip():
                 tag_name = _local_tag(el.tag).lower()
-                if tag_name in {"creator", "lastmodifiedby", "title", "subject", "description", "keywords"}:
+                if tag_name in {"creator", "lastmodifiedby", "title", "subject", "description", "keywords", "category", "contentstatus", "identifier", "language", "version"}:
                     transformed = transform_fn(el.text)
                     el.text = transformed
                     collected_after.append(transformed)
 
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True), collected_after
+    return _serialize_office_xml(root, prefixes), collected_after
+
+
+def _paragraph_groups(p):
+    groups = [[]]
+    def barrier():
+        if groups[-1]:
+            groups.append([])
+    def walk(el):
+        for node in el:
+            tag = _local_tag(node.tag)
+            if tag == "p":
+                barrier()
+                continue
+            if tag in {"hyperlink", "tab", "br", "cr", "fldChar", "instrText"}:
+                barrier()
+                if tag == "hyperlink":
+                    walk(node)
+                barrier()
+            elif tag == "t":
+                groups[-1].append(node)
+            else:
+                walk(node)
+    walk(p)
+    return [g for g in groups if g]
 
 
 def _collect_paragraph_t_nodes(elem: ET.Element, out: List[ET.Element]) -> None:
     for child in elem:
+        if not isinstance(child.tag, str):
+            continue
         ltag = _local_tag(child.tag)
         if ltag == "p":
             # Do not descend into nested paragraphs (e.g. text boxes have their own <w:p>)
@@ -755,6 +847,133 @@ def _check_ooxml_encrypted(path: Path) -> bool:
         if "encryptedpackage" in names or "encryptioninfo" in names:
             return True
     return False
+
+
+def _empty_bibliography_part(low, root):
+    if re.fullmatch(r"customxml/item\d+\.xml", low):
+        return (root.tag == "{http://schemas.openxmlformats.org/officeDocument/2006/bibliography}Sources"
+                and len(root) == 0 and not (root.text or "").strip()
+                and set(root.attrib).issubset({"SelectedStyle", "StyleName"})
+                and root.attrib.get("SelectedStyle", "/APA.XSL") == "/APA.XSL"
+                and root.attrib.get("StyleName", "APA") == "APA")
+    if re.fullmatch(r"customxml/itemprops\d+\.xml", low):
+        ns = "{http://schemas.openxmlformats.org/officeDocument/2006/customXml}"
+        refs = list(root.iter(ns+"schemaRef"))
+        return (root.tag == ns+"datastoreItem" and len(refs) == 1
+                and refs[0].attrib == {ns+"uri": "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"}
+                and all(el.tag in {ns+"datastoreItem", ns+"schemaRefs", ns+"schemaRef"}
+                        and not (el.text or "").strip() for el in root.iter()))
+    return False
+
+
+def _preview_removal(zin):
+    """Office preview thumbnails are rendered derivatives and can contain PII.
+    Remove only a standard package thumbnail and its root relationship.
+    """
+    if "_rels/.rels" not in zin.namelist():
+        return set(), None
+    root, prefixes = _parse_office_xml(zin.read("_rels/.rels"))
+    names = set()
+    for rel in list(root):
+        target = rel.attrib.get("Target", "").lstrip("/")
+        if (rel.attrib.get("Type") == "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"
+                and re.fullmatch(r"docProps/thumbnail\.(?:jpeg|jpg|png)", target, re.I)
+                and target in zin.namelist() and rel.attrib.get("TargetMode", "Internal") == "Internal"):
+            names.add(target)
+            root.remove(rel)
+    return names, _serialize_office_xml(root, prefixes) if names else None
+
+
+def inspect_ooxml(path, vault, mode, strict):
+    """Audit the actual ZIP output, including non-edited XML parts and attributes.
+    Non-XML payloads and unfamiliar parts do not receive a PASS.
+    """
+    texts = []
+    unknown = 0
+    expected = "word/document.xml" if path.suffix.lower() == ".docx" else "xl/workbook.xml"
+    known_parts = re.compile(
+        r"(?:\[content_types\]\.xml|docprops/(?:core|app)\.xml|"
+        r"word/(?:document|header\d*|footer\d*|footnotes|endnotes|comments|styles|styleswitheffects|numbering|settings|websettings|fonttable)\.xml|"
+        r"xl/(?:workbook|styles|sharedstrings|calcchain)\.xml|xl/worksheets/sheet\d+\.xml|"
+        r"(?:word|xl)/theme/theme\d+\.xml|(?:.*/)?_rels/[^/]*\.rels)"
+    )
+    with zipfile.ZipFile(path) as z:
+        names = [i.filename.lower() for i in z.infolist()]
+        if expected not in names or "[content_types].xml" not in names or len(set(names)) != len(names):
+            return {"unverified": True, "reason_code": "INVALID_OR_DUPLICATE_OOXML_PARTS",
+                    "reason": "Missing or duplicate package part."}
+        if len(names) > 10000 or sum(i.file_size for i in z.infolist()) > 256 * 1024 * 1024:
+            return {"unverified": True, "reason_code": "OOXML_SIZE_LIMIT", "reason": "Package exceeds conservative size bounds."}
+        if z.comment:
+            unknown += 1
+        for info in z.infolist():
+            if info.is_dir():
+                continue
+            low = info.filename.lower()
+            if info.comment or info.extra:
+                unknown += 1
+            if not low.endswith((".xml", ".rels")):
+                unknown += 1
+                continue
+            raw = z.read(info)
+            # Parse XML (including comments and processing instructions) without DTD.
+            if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+                unknown += 1
+                continue
+            root = ET.fromstring(raw, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True)))
+            if not known_parts.fullmatch(low) and not _empty_bibliography_part(low, root):
+                unknown += 1
+            consumed = set()
+            for el in root.iter():
+                if not isinstance(el.tag, str):
+                    if el.text:
+                        texts.append(el.text)
+                    continue
+                lt = _local_tag(el.tag).lower()
+                if lt == "p":
+                    nodes = []
+                    _collect_paragraph_t_nodes(el, nodes)
+                    texts.append("".join(n.text or "" for n in nodes))
+                    consumed.update(nodes)
+                if lt in {"si", "is"}:
+                    nodes = [n for n in el.iter() if isinstance(n.tag, str) and _local_tag(n.tag) == "t"]
+                    texts.append("".join(n.text or "" for n in nodes))
+                    consumed.update(nodes)
+                for key, val in el.attrib.items():
+                    name = _local_tag(key).lower()
+                    # External/opaque targets and human metadata may not be replaced safely.
+                    if name in {"author", "initials", "manager", "company"} and val and not PLACEHOLDER_RE.fullmatch(val):
+                        unknown += 1
+                    if name == "targetmode" and val.lower() == "external":
+                        unknown += 1
+                    if val:
+                        texts.append(val)
+                if lt == "f" and '"' in (el.text or ""):
+                    unknown += 1
+                if lt == "c" and el.attrib.get("t") in {"str", "e"}:
+                    unknown += 1
+                if low == "docprops/app.xml" and lt in {"company", "manager", "hyperlinkbase"} and (el.text or "").strip():
+                    unknown += 1
+            for el in root.iter():
+                if el not in consumed and el.text and el.text.strip():
+                    texts.append(el.text)
+                if el.tail and el.tail.strip():
+                    texts.append(el.tail)
+            texts.append(info.filename)
+    # Audit each logical field individually; do not join unrelated names and values.
+    audits = [residual_audit_text(t, vault, mode, strict) for t in texts if t]
+    merged = {"clean": all(a["clean"] for a in audits), "leaked_vault_count": 0,
+              "leaked_vault_entries": [], "residual_detected_count": 0, "residual_detected": []}
+    for audit in audits:
+        for key in ("leaked_vault_count", "residual_detected_count"):
+            merged[key] += audit[key]
+        for key in ("leaked_vault_entries", "residual_detected"):
+            merged[key].extend(audit[key])
+    if unknown:
+        return {"unverified": True, "reason_code": "OOXML_CONTENT_UNVERIFIED", "reason":
+                "Package contains media, external links, metadata, or unfamiliar/opaque parts requiring local review.",
+                "residual_audit": merged}
+    return {"residual_audit": merged}
 
 
 def redact_docx_file(
@@ -784,8 +1003,11 @@ def redact_docx_file(
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        preview_names, root_rels = _preview_removal(zin)
         for info in zin.infolist():
-            raw = zin.read(info.filename)
+            if info.filename in preview_names:
+                continue
+            raw = (root_rels if info.filename == "_rels/.rels" and root_rels is not None else zin.read(info.filename))
             low = info.filename.lower()
             if low.startswith("word/media/"):
                 embedded_media.append(info.filename)
@@ -801,7 +1023,7 @@ def redact_docx_file(
                 if low == "docprops/core.xml":
                     # Scrub author metadata conservatively
                     def _meta_transform(chunk: str) -> str:
-                        if chunk.strip() and not PLACEHOLDER_RE.fullmatch(chunk.strip()):
+                        if chunk.strip():
                             tok = vault.get_or_create_token(chunk.strip(), "PERSON")
                             hit_totals["METADATA"] = hit_totals.get("METADATA", 0) + 1
                             return tok
@@ -882,13 +1104,13 @@ def _transform_xlsx_xml_bytes(xml_bytes: bytes, is_shared_strings: bool, is_core
     ET.register_namespace("", "http://schemas.openxmlformats.org/spreadsheetml/2006/main")
     ET.register_namespace("dc", "http://purl.org/dc/elements/1.1/")
     ET.register_namespace("cp", "http://schemas.openxmlformats.org/package/2006/metadata/core-properties")
-    root = ET.fromstring(xml_bytes)
+    root, prefixes = _parse_office_xml(xml_bytes)
     collected: List[str] = []
 
     if is_core_props:
         for el in root.iter():
             if el.text and el.text.strip():
-                if _local_tag(el.tag).lower() in {"creator", "lastmodifiedby", "title", "subject"}:
+                if _local_tag(el.tag).lower() in {"creator", "lastmodifiedby", "title", "subject", "description", "keywords", "category", "contentstatus", "identifier", "language", "version"}:
                     el.text = transform_fn(el.text)
                     collected.append(el.text)
     elif is_shared_strings:
@@ -902,10 +1124,7 @@ def _transform_xlsx_xml_bytes(xml_bytes: bytes, is_shared_strings: bool, is_core
             transformed = transform_fn(combined)
             collected.append(transformed)
             if transformed != combined:
-                t_nodes[0].text = transformed
-                t_nodes[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-                for extra in t_nodes[1:]:
-                    extra.text = ""
+                _replace_nodes(t_nodes, transformed)
     else:
         # Worksheet inlineStr cells <c t="inlineStr"><is><t>...</t></is></c>
         for is_node in [el for el in root.iter() if _local_tag(el.tag) == "is"]:
@@ -918,11 +1137,9 @@ def _transform_xlsx_xml_bytes(xml_bytes: bytes, is_shared_strings: bool, is_core
             transformed = transform_fn(combined)
             collected.append(transformed)
             if transformed != combined:
-                t_nodes[0].text = transformed
-                for extra in t_nodes[1:]:
-                    extra.text = ""
+                _replace_nodes(t_nodes, transformed)
 
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True), collected
+    return _serialize_office_xml(root, prefixes), collected
 
 
 def redact_xlsx_file(
@@ -952,8 +1169,11 @@ def redact_xlsx_file(
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        preview_names, root_rels = _preview_removal(zin)
         for info in zin.infolist():
-            raw = zin.read(info.filename)
+            if info.filename in preview_names:
+                continue
+            raw = (root_rels if info.filename == "_rels/.rels" and root_rels is not None else zin.read(info.filename))
             low = info.filename.lower()
             if low.startswith("xl/media/"):
                 embedded_media.append(info.filename)
@@ -972,7 +1192,7 @@ def redact_xlsx_file(
             elif low == "docprops/core.xml":
                 xml_parts_processed.append(info.filename)
                 def _meta_transform(chunk: str) -> str:
-                    if chunk.strip() and not PLACEHOLDER_RE.fullmatch(chunk.strip()):
+                    if chunk.strip():
                         tok = vault.get_or_create_token(chunk.strip(), "PERSON")
                         hit_totals["METADATA"] = hit_totals.get("METADATA", 0) + 1
                         return tok
@@ -1054,7 +1274,7 @@ def redact_text_file(
 ) -> Dict[str, Any]:
     raw_bytes = src.read_bytes()
     enc = detect_text_encoding(raw_bytes)
-    text = raw_bytes.decode(enc, errors="replace")
+    text = raw_bytes.decode(enc, errors="strict")
     redacted, hits = apply_redaction_to_text(text, vault, mode=mode, strict=strict)
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(redacted.encode("utf-8"))
@@ -1076,7 +1296,7 @@ def restore_text_file(
 ) -> Dict[str, Any]:
     raw_bytes = src.read_bytes()
     enc = detect_text_encoding(raw_bytes)
-    text = raw_bytes.decode(enc, errors="replace")
+    text = raw_bytes.decode(enc, errors="strict")
     restored, stats = apply_restore_to_text(text, vault, fix_mangled=fix_mangled)
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(restored.encode("utf-8"))
@@ -1128,7 +1348,7 @@ def sanitize_display_path(path_str: str) -> str:
     return out
 
 
-def execute_redact_batch(
+def _execute_redact_staged(
     inputs: Sequence[Path],
     out_dir: Path,
     vault_path: Path,
@@ -1138,7 +1358,7 @@ def execute_redact_batch(
     existing_vault: Optional[Path] = None,
     sanitize_report_paths: bool = False,
 ) -> Dict[str, Any]:
-    vault = RedactionVault.load(existing_vault) if (existing_vault and existing_vault.is_file()) else RedactionVault()
+    vault = RedactionVault.load(existing_vault) if existing_vault else RedactionVault()
     vault.add_custom_terms(custom_terms)
 
     # Guardrail: warn if vault is placed directly inside out_dir
@@ -1218,6 +1438,8 @@ def execute_redact_batch(
             )
             continue
 
+        if ext in DOCX_EXTENSIONS | XLSX_EXTENSIONS and not detail.get("unverified"):
+            detail.update(inspect_ooxml(dst, vault, mode, strict))
         if detail.get("unverified"):
             results.append(
                 {
@@ -1278,6 +1500,23 @@ def execute_redact_batch(
             }
         )
 
+    # Earlier files may contain terms discovered only in later inputs.
+    for rec in results:
+        if rec["status"] != "PASS":
+            continue
+        emitted = Path(rec["output"])
+        if not residual_audit_text(emitted.name, vault, mode, strict)["clean"]:
+            rec["status"] = "UNVERIFIED"
+            rec["reason_code"] = "SENSITIVE_FILENAME_RENAME_REQUIRED"
+            continue
+        if emitted.suffix.lower() in DOCX_EXTENSIONS | XLSX_EXTENSIONS:
+            check = inspect_ooxml(emitted, vault, mode, strict)
+        else:
+            check = {"residual_audit": residual_audit_text(emitted.read_text(encoding="utf-8"), vault, mode, strict)}
+        if check.get("unverified") or not check["residual_audit"]["clean"]:
+            rec["status"] = "UNVERIFIED" if check.get("unverified") else "FAIL"
+            rec["reason_code"] = check.get("reason_code", "LATE_DISCOVERED_RESIDUAL")
+            rec.update({k: v for k, v in check.items() if k in {"reason", "residual_audit"}})
     vault.save(vault_path)
 
     statuses = {r["status"] for r in results}
@@ -1321,7 +1560,7 @@ def execute_redact_batch(
     return summary
 
 
-def execute_restore_batch(
+def _execute_restore_staged(
     inputs: Sequence[Path],
     out_dir: Path,
     vault_path: Path,
@@ -1349,6 +1588,11 @@ def execute_restore_batch(
         if dst.resolve() == src.resolve():
             raise ValueError(f"Refusing to overwrite input file: {src}")
 
+        if ext in DOCX_EXTENSIONS | XLSX_EXTENSIONS:
+            coverage = inspect_ooxml(src, vault, "pii", False)
+            if coverage.get("unverified"):
+                results.append({"input": str(src), "status": "UNVERIFIED", "reason_code": coverage["reason_code"], "output": None})
+                continue
         if ext in CSV_EXTENSIONS:
             stats = restore_csv_file(src, dst, vault, fix_mangled=fix_mangled)
         elif ext in DOCX_EXTENSIONS:
@@ -1368,6 +1612,10 @@ def execute_restore_batch(
             )
             continue
 
+        if any(re.match(r"\[\[S[A-Z]{16}_", tok) and not tok.startswith("[[" + vault.namespace + "_") for tok in stats["unknown_tokens"]):
+            results.append({"input": str(src), "status": "UNVERIFIED", "reason_code": "VAULT_SESSION_MISMATCH",
+                            "output": None})
+            continue
         has_unknown = bool(stats["unknown_tokens"])
         has_leftover = bool(stats["leftover_placeholders"])
         has_mangled_unfixed = bool(stats["mangled_tokens"]) and not fix_mangled
@@ -1417,6 +1665,153 @@ def execute_restore_batch(
     return summary
 
 
+def _path(path):
+    # Absolute paths preserve symlink information, unlike resolve().
+    return Path(os.path.abspath(path))
+
+
+def _check_components(path):
+    for part in (*reversed(path.parents), path):
+        try:
+            st = part.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+            raise ValueError("Symlink/junction path requires an explicit physical path.")
+
+
+def _inside(child, parent):
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _preflight(inputs, out_dir=None, vault_write=None, vault_read=None, reports=(), rules_read=None, restore=False):
+    reads = [*map(_path, inputs)]
+    if vault_read:
+        reads.append(_path(vault_read))
+    if rules_read:
+        reads.append(_path(rules_read))
+    writes = [*map(_path, reports)]
+    if vault_write:
+        writes.append(_path(vault_write))
+    if out_dir is not None:
+        out_dir = _path(out_dir)
+        _check_components(out_dir)
+        if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
+            raise ValueError("Output directory must be new or empty.")
+        if any(_inside(x, out_dir) for x in reads):
+            raise ValueError("Input, rules or vault located inside output directory.")
+        if vault_write and _inside(_path(vault_write), out_dir):
+            raise ValueError("Vault inside the shareable output directory.")
+        name = default_restored_name if restore else default_redacted_name
+        writes.extend(out_dir / name(_path(x)) for x in inputs)
+    for p in reads + writes:
+        _check_components(p)
+    if any(not p.is_file() for p in reads):
+        raise ValueError("Required input, vault or rules file does not exist.")
+    folded = lambda p: os.path.normcase(str(p)).casefold()
+    if len({folded(p) for p in writes}) != len(writes) or any(p.exists() for p in writes):
+        raise ValueError("Output collision or existing destination; no overwrite.")
+    for i, one in enumerate(reads):
+        if any(os.path.samefile(one, other) for other in reads[i+1:]):
+            raise ValueError("Duplicate or aliased input.")
+    for dest in writes:
+        if any(dest != other and _inside(other, dest) for other in writes):
+            raise ValueError("A file output would also be used as a directory.")
+    return reads
+
+
+def _publish_new(source, destination):
+    """Copy to a private staging file on the destination volume, then atomically
+    link without replacing any existing destination. Filesystems without hard
+    links fail closed. Never publish a partially written file.
+    """
+    _check_components(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".ldrr-", dir=destination.parent)
+    try:
+        with os.fdopen(fd, "wb") as out, source.open("rb") as src:
+            shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+        _check_components(destination)
+        os.link(tmp, destination)
+        return destination.stat()
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _rollback_created(entries):
+    for p, st in reversed(entries):
+        try:
+            if os.path.samestat(p.lstat(), st):
+                p.unlink()
+        except OSError:
+            pass
+
+
+def _transaction(inputs, out_dir, vault_path, stage_func, *, restore=False, existing_vault=None):
+    inputs = list(map(_path, inputs))
+    out_dir, vault_path = _path(out_dir), _path(vault_path)
+    reads = _preflight(inputs, out_dir, None if restore else vault_path,
+                       vault_path if restore else existing_vault, restore=restore)
+    before = {p: sha256_file(p) for p in reads}
+    created = []
+    with tempfile.TemporaryDirectory(prefix="ldrr-stage-") as stage:
+        stage = Path(stage)
+        result = stage_func(inputs, stage / "files", vault_path if restore else stage / "vault.json")
+        # Do not expose blocked files or partially verified batches.
+        allow = result["verdict"] == "PASS" or (restore and result["verdict"] == "WARN")
+        if allow:
+            try:
+                if any(sha256_file(p) != h for p, h in before.items()):
+                    raise ValueError("An input changed during processing.")
+                pairs = []
+                if not restore:
+                    pairs.append((stage / "vault.json", vault_path))
+                for rec in result["files"]:
+                    if rec.get("output"):
+                        source = Path(rec["output"])
+                        pairs.append((source, out_dir / source.name))
+                        rec["output"] = str(out_dir / source.name)
+                for source, dest in pairs:
+                    digest = sha256_file(source)
+                    created.append((dest, _publish_new(source, dest)))
+                    if sha256_file(dest) != digest:
+                        raise ValueError("Output verification failed.")
+                if any(sha256_file(p) != h for p, h in before.items()):
+                    raise ValueError("An input changed before completion.")
+            except Exception:
+                _rollback_created(created)
+                raise
+        else:
+            for rec in result["files"]:
+                rec["output"] = None
+                rec.pop("output_sha256", None)
+                if rec["status"] == "PASS":
+                    rec["status"] = "UNVERIFIED"
+                    rec["reason_code"] = "BATCH_NOT_PUBLISHED"
+            if not restore:
+                result["vault_entry_count"] = 0
+        result["vault_path"] = str(vault_path)
+        return result
+
+
+def execute_redact_batch(inputs, out_dir, vault_path, mode="pii", strict=False,
+                         custom_terms=(), existing_vault=None, sanitize_report_paths=False):
+    return _transaction(inputs, out_dir, vault_path,
+        lambda src, dst, v: _execute_redact_staged(src, dst, v, mode, strict, custom_terms, existing_vault),
+        existing_vault=existing_vault)
+
+
+def execute_restore_batch(inputs, out_dir, vault_path, fix_mangled=False, sanitize_report_paths=False):
+    return _transaction(inputs, out_dir, vault_path,
+        lambda src, dst, v: _execute_restore_staged(src, dst, v, fix_mangled), restore=True)
+
+
 def execute_audit_files(
     inputs: Sequence[Path],
     vault_path: Optional[Path] = None,
@@ -1424,7 +1819,7 @@ def execute_audit_files(
     strict: bool = False,
     sanitize_report_paths: bool = False,
 ) -> Dict[str, Any]:
-    vault = RedactionVault.load(vault_path) if (vault_path and vault_path.is_file()) else None
+    vault = RedactionVault.load(vault_path) if vault_path else None
     results: List[Dict[str, Any]] = []
 
     for src in inputs:
@@ -1436,42 +1831,25 @@ def execute_audit_files(
             code, reason = UNSUPPORTED_BINARY_EXTENSIONS[ext]
             results.append({"input": str(src), "status": "UNVERIFIED", "reason_code": code, "reason": reason})
             continue
-        if ext in DOCX_EXTENSIONS:
+        if ext in DOCX_EXTENSIONS | XLSX_EXTENSIONS:
             if _check_ooxml_encrypted(src):
-                results.append({"input": str(src), "status": "UNVERIFIED", "reason_code": "ENCRYPTED_OR_INVALID_DOCX"})
+                results.append({"input": str(src), "status": "UNVERIFIED", "reason_code": "ENCRYPTED_OR_INVALID_OOXML"})
                 continue
-            texts: List[str] = []
-            with zipfile.ZipFile(src, "r") as zf:
-                for info in zf.infolist():
-                    low = info.filename.lower()
-                    if low == "word/document.xml" or re.match(r"^word/(header|footer)\d*\.xml$", low) or low in {"word/comments.xml", "docprops/core.xml"}:
-                        _, t = _transform_docx_xml_bytes(zf.read(info.filename), lambda s: s)
-                        texts.extend(t)
-            audit = residual_audit_text("\n".join(texts), vault=vault, mode=mode, strict=strict)
-        elif ext in XLSX_EXTENSIONS:
-            if _check_ooxml_encrypted(src):
-                results.append({"input": str(src), "status": "UNVERIFIED", "reason_code": "ENCRYPTED_OR_INVALID_XLSX"})
+            info = inspect_ooxml(src, vault, mode, strict)
+            if info.get("unverified"):
+                results.append({"input": str(src), "status": "UNVERIFIED", **info})
                 continue
-            texts = []
-            with zipfile.ZipFile(src, "r") as zf:
-                for info in zf.infolist():
-                    low = info.filename.lower()
-                    if low == "xl/sharedstrings.xml":
-                        _, t = _transform_xlsx_xml_bytes(zf.read(info.filename), True, False, lambda s: s)
-                        texts.extend(t)
-                    elif re.match(r"^xl/worksheets/sheet\d+\.xml$", low):
-                        _, t = _transform_xlsx_xml_bytes(zf.read(info.filename), False, False, lambda s: s)
-                        texts.extend(t)
-                    elif low == "docprops/core.xml":
-                        _, t = _transform_xlsx_xml_bytes(zf.read(info.filename), False, True, lambda s: s)
-                        texts.extend(t)
-            audit = residual_audit_text("\n".join(texts), vault=vault, mode=mode, strict=strict)
+            audit = info["residual_audit"]
         elif ext in TEXT_EXTENSIONS or ext in CSV_EXTENSIONS:
             raw_bytes = src.read_bytes()
             enc = detect_text_encoding(raw_bytes)
-            audit = residual_audit_text(raw_bytes.decode(enc, errors="replace"), vault=vault, mode=mode, strict=strict)
+            audit = residual_audit_text(raw_bytes.decode(enc, errors="strict"), vault=vault, mode=mode, strict=strict)
         else:
             results.append({"input": str(src), "status": "UNVERIFIED", "reason_code": "UNSUPPORTED_EXTENSION"})
+            continue
+
+        if not residual_audit_text(src.name, vault, mode, strict)["clean"]:
+            results.append({"input": str(src), "status": "UNVERIFIED", "reason_code": "SENSITIVE_FILENAME_RENAME_REQUIRED"})
             continue
 
         results.append(
@@ -1509,6 +1887,7 @@ def _sanitize_paths_recursive(obj: Any) -> Any:
 
 
 def render_markdown_report(result: Dict[str, Any]) -> str:
+    result = _report_view(result)
     action = result.get("action", "redact")
     verdict = result["verdict"]
     verdict_zh = {
@@ -1579,7 +1958,7 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
         if notes:
             lines.extend(notes)
         else:
-            lines.append("所有支持格式文件均通过原文件零改动校验与二次残留扫描，可安全将 `.redacted.*` 文件交给外部 AI 处理。")
+            lines.append("支持范围内未检出残留；这不是隐私安全保证，外发前核对内容、文件名和接收范围。")
         lines.append("")
 
         lines.append("## 4. 发给外部 AI 时推荐附带的占位符保护提示词")
@@ -1630,92 +2009,85 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
 
 
 def _exit_code_for_verdict(verdict: str) -> int:
-    if verdict in {"PASS", "WARN"}:
+    if verdict == "PASS":
         return 0
+    if verdict == "WARN":
+        return 2
     if verdict == "FAIL":
         return 1
     return 2  # UNVERIFIED
 
 
-def cmd_redact(args: argparse.Namespace) -> int:
-    inputs = [Path(p).resolve() for p in args.inputs]
-    out_dir = Path(args.out_dir).resolve()
-    vault_path = Path(args.vault).resolve()
-    custom_terms = load_custom_rules(args.rules, args.term or [])
-    existing = Path(args.reuse_vault).resolve() if args.reuse_vault else None
+def _report_view(result):
+    """Report only ordinal IDs, never source paths or arbitrary embedded values."""
+    view = json.loads(json.dumps(result))
+    view.pop("environment", None)
+    view.pop("csv_cross_file_seeding", None)
+    if "vault_path" in view:
+        view["vault_path"] = "(local only / hidden)"
+    for i, rec in enumerate(view.get("files", []), 1):
+        label = f"file-{i:03d}"
+        rec["input"] = label
+        if rec.get("output"):
+            rec["output"] = label
+        rec.pop("extra", None)
+        if "reason" in rec:
+            rec["reason"] = rec.get("reason_code", "Review required")
+        if rec.get("warnings"):
+            rec["warnings"] = ["Local review required."]
+        # Unknown placeholder spelling may itself contain private content.
+        st = rec.get("stats", {})
+        for k in ("unknown_tokens", "leftover_placeholders"):
+            if st.get(k):
+                st[k] = [f"{len(st[k])} item(s)"]
+        if st.get("mangled_tokens"):
+            st["mangled_tokens"] = [{} for _ in st["mangled_tokens"]]
+    return view
 
-    result = execute_redact_batch(
-        inputs=inputs,
-        out_dir=out_dir,
-        vault_path=vault_path,
-        mode=args.mode,
-        strict=args.strict,
-        custom_terms=custom_terms,
-        existing_vault=existing,
-        sanitize_report_paths=args.sanitize_paths,
-    )
-    if args.json_out:
-        jp = Path(args.json_out)
-        jp.parent.mkdir(parents=True, exist_ok=True)
-        jp.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+
+def _write_reports(result, args):
+    view = _report_view(result)
     md = render_markdown_report(result)
-    if args.report:
-        rp = Path(args.report)
-        rp.parent.mkdir(parents=True, exist_ok=True)
-        rp.write_text(md, encoding="utf-8")
-    else:
+    with tempfile.TemporaryDirectory(prefix="ldrr-report-") as tmp:
+        created = []
+        try:
+            for path, data, name in ((args.json_out, json.dumps(view, ensure_ascii=False, indent=2), "report.json"),
+                                      (args.report, md, "report.md")):
+                if path:
+                    source = Path(tmp) / name
+                    source.write_text(data, encoding="utf-8")
+                    dest = _path(path)
+                    created.append((dest, _publish_new(source, dest)))
+        except Exception:
+            _rollback_created(created)
+            raise
+    if not args.report:
         sys.stdout.write(md)
     return _exit_code_for_verdict(result["verdict"])
+
+
+def cmd_redact(args: argparse.Namespace) -> int:
+    inputs = list(map(_path, args.inputs))
+    existing = _path(args.reuse_vault) if args.reuse_vault else None
+    _preflight(inputs, args.out_dir, args.vault, existing,
+               [p for p in [args.report, args.json_out] if p], args.rules)
+    custom_terms = load_custom_rules(args.rules, args.term or [])
+    return _write_reports(execute_redact_batch(inputs, args.out_dir, args.vault,
+                          args.mode, args.strict, custom_terms, existing), args)
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
-    inputs = [Path(p).resolve() for p in args.inputs]
-    out_dir = Path(args.out_dir).resolve()
-    vault_path = Path(args.vault).resolve()
-
-    result = execute_restore_batch(
-        inputs=inputs,
-        out_dir=out_dir,
-        vault_path=vault_path,
-        fix_mangled=args.fix_mangled,
-        sanitize_report_paths=args.sanitize_paths,
-    )
-    if args.json_out:
-        jp = Path(args.json_out)
-        jp.parent.mkdir(parents=True, exist_ok=True)
-        jp.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    md = render_markdown_report(result)
-    if args.report:
-        rp = Path(args.report)
-        rp.parent.mkdir(parents=True, exist_ok=True)
-        rp.write_text(md, encoding="utf-8")
-    else:
-        sys.stdout.write(md)
-    return _exit_code_for_verdict(result["verdict"])
+    inputs = list(map(_path, args.inputs))
+    _preflight(inputs, args.out_dir, None, args.vault,
+               [p for p in [args.report, args.json_out] if p], restore=True)
+    return _write_reports(execute_restore_batch(inputs, args.out_dir, args.vault, args.fix_mangled), args)
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
-    inputs = [Path(p).resolve() for p in args.inputs]
-    vault_path = Path(args.vault).resolve() if args.vault else None
-    result = execute_audit_files(
-        inputs=inputs,
-        vault_path=vault_path,
-        mode=args.mode,
-        strict=args.strict,
-        sanitize_report_paths=args.sanitize_paths,
-    )
-    if args.json_out:
-        jp = Path(args.json_out)
-        jp.parent.mkdir(parents=True, exist_ok=True)
-        jp.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    md = render_markdown_report(result)
-    if args.report:
-        rp = Path(args.report)
-        rp.parent.mkdir(parents=True, exist_ok=True)
-        rp.write_text(md, encoding="utf-8")
-    else:
-        sys.stdout.write(md)
-    return _exit_code_for_verdict(result["verdict"])
+    inputs = list(map(_path, args.inputs))
+    _preflight(inputs, vault_read=args.vault, reports=[p for p in [args.report, args.json_out] if p])
+    vault_path = _path(args.vault) if args.vault else None
+    return _write_reports(execute_audit_files(inputs, vault_path, args.mode, args.strict), args)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1765,13 +2137,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+            sys.stdout.reconfigure(encoding="utf-8", errors="strict")
+            sys.stderr.reconfigure(encoding="utf-8", errors="strict")
         except Exception:
             pass
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (ValueError, OSError, KeyError, TypeError, csv.Error, zipfile.BadZipFile, ET.ParseError):
+        # Exceptions from document parsers may contain original text/paths.
+        sys.stderr.write("UNVERIFIED: input, package, vault or destination failed safety validation; no overwrite permitted.\n")
+        return 2
 
 
 if __name__ == "__main__":

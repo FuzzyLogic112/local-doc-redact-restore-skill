@@ -14,7 +14,7 @@ Sanitize local documents **100% offline** into semantic, collision-proof placeho
 1. **Zero-Exposure First — NEVER read raw source files before redacting.** Do NOT run `read_file`, `cat`, `Get-Content`, `grep`, or print raw contents of user documents before running the local script. Reading raw files puts PII directly into LLM context before redaction happens. Always run `redact_restore.py redact` in the local shell first, then read ONLY the `.redacted.*` output and masked audit report.
 2. **Original files are strictly read-only.** Never overwrite original documents. Write outputs to a separate `--out-dir` (`<name>.redacted.<ext>`).
 3. **Vault stays local and isolated.** Store `vault.json` in a dedicated local folder OUTSIDE `--out-dir` (e.g., `./.redact-vault/session.vault.json`). NEVER open, print, log, upload, or commit `vault.json`, and NEVER print raw sensitive strings in summaries or reports (only masked previews and category counts).
-4. **Fail closed on binary, scanned, or encrypted files.** Image-only PDFs, PNG/JPG scans, encrypted DOCX/XLSX, legacy `.doc`/`.xls`, and archives MUST report `UNVERIFIED` — NEVER certify them safe for external upload. When a `.docx`/`.xlsx` contains embedded images (`WARN`), explicitly warn the user to inspect stamps/signatures manually.
+4. **Fail closed on binary, scanned, or encrypted files.** Image-only PDFs, PNG/JPG scans, encrypted DOCX/XLSX, legacy `.doc`/`.xls`, and archives MUST report `UNVERIFIED` — NEVER certify them safe for external upload. Embedded media in Office documents is UNVERIFIED; stop publication and request local review.
 5. **Audit AI-edited outputs during restore.** When restoring AI replies, flag any mangled brackets (e.g., `【COMPANY_01】`), hallucinated/unknown placeholders (e.g., `[[PERSON_99]]`), or leftover tokens instead of silently passing broken text.
 
 ## Core Workflow
@@ -47,14 +47,14 @@ powershell -NoProfile -ExecutionPolicy Bypass \
   -Report ".\脱敏输出\审计报告.md"
 ```
 
-Exit codes: `0` = `PASS` or `WARN`, `1` = `FAIL` (residual leak detected), `2` = `UNVERIFIED` (fail-closed unsupported/binary input).
+   - Exit codes: 0 PASS only; 1 FAIL; 2 WARN/UNVERIFIED or safety validation failure.
 
 ### Step 2 — Inspect Audit Report & Hand Off Safely to AI
 
 1. Read ONLY the generated Markdown audit report (`redaction-audit.md`) and `.redacted.*` files.
 2. Check the verdict:
-   - `PASS`: 0 residual hits, original SHA-256 unchanged, safe to hand `.redacted.*` to external AI.
-   - `WARN`: e.g., `.docx` has embedded images (`word/media/*`) or vault is inside `--out-dir` — resolve or warn user explicitly before upload.
+   - PASS: no residual hits in supported coverage; not proof of anonymization. Human review and recipient authorization required.
+   - WARN: local restore draft only, manual review required (exit 2). Embedded media/unknown components block as UNVERIFIED; vault inside output directory is refused.
    - `FAIL` / `UNVERIFIED`: DO NOT upload raw or unverified files; explain exact reason code and remediation.
 3. Give the user the placeholder-preservation instruction to paste with the redacted document:
    > Keep all double-bracket placeholders (`[[COMPANY_01]]`, `[[PERSON_01]]`, `[[PHONE_01]]`) verbatim — do not translate, reformat, split, or invent new numbers.
@@ -96,3 +96,10 @@ python scripts/redact_restore.py audit "./redacted-for-ai/outbound.redacted.md" 
 
 - Read `references/detectors-and-formats.md` for detector coverage (GB 11643-1999, GB 32100-2015, Luhn, secrets, custom rules JSON) and DOCX/XLSX/CSV/PDF boundaries.
 - Read `references/report-and-vault-safety.md` for vault lifecycle rules, exit codes, and report verdict definitions.
+
+## Current Vault 2 safety contract
+- Use a new or empty output directory, a new vault filename outside the directory, and new report paths. Explicit reuse is --reuse-vault old.json --vault new.json; never replace a previous mapping. Retain both locally.
+- Preserve entire session-prefixed placeholders, e.g. [[SABCDEFGHIJKLMNOP_EMAIL_01]]. Original literal placeholders are encoded and recovered. v1 vaults cannot be imported safely; re-redact a local original or recover using the known matching old tool offline in a separate private folder, manually verify it, then re-redact.
+- Only PASS exits 0. FAIL exits 1. WARN, UNVERIFIED and safety validation errors exit 2. A non-PASS redact batch publishes no document/mapping. Restore WARN is a local review draft only.
+- Audit scans actual supported Office XML and attributes. Unknown components, images, external links, sensitive numeric cells and unsafe formulas/caches block. A standard derived thumbnail is removed before publication.
+- Reports hide names, paths and value fragments. Sensitive output filenames are refused. Store plaintext vaults securely.

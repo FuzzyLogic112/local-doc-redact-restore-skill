@@ -24,8 +24,8 @@
 |---|---|---|
 | `.txt`, `.md`, `.log`, `.json`, `.yaml`, `.yml`, `.env`, `.ini`, `.xml`, `.html`, `.sql` | Full bidirectional (`redact` / `restore` / `audit`) | Auto-detects UTF-8-SIG / UTF-8 / GB18030 / GBK; writes clean UTF-8. |
 | `.csv`, `.tsv` | Full bidirectional + cross-file entity seeding | Auto-detects UTF-8 & Windows GBK/GB18030; columns matching `姓名`/`公司`/`手机号`/`身份证号`/`银行卡号`/`Name`/`Company` seed the shared session vault before unstructured prose files are processed. |
-| `.docx` (OOXML Word) | Full bidirectional (zero external deps) | Processes `word/document.xml` (paragraphs, tables, text boxes), `word/header*.xml`, `word/footer*.xml`, footnotes/endnotes/comments, and `docProps/core.xml` metadata. Merges split `<w:r><w:t>` runs per paragraph so Word's XML splitting cannot hide PII. Flags embedded `word/media/*` images with `WARN`. |
-| `.xlsx` (OOXML Excel) | Full bidirectional (zero external deps) | Processes `xl/sharedStrings.xml`, worksheet `inlineStr` cells, and `docProps/core.xml` metadata while preserving formulas and numeric cells. Flags `xl/media/*` with `WARN`. |
+| `.docx` (OOXML Word) | Full bidirectional (zero external deps) | Processes `word/document.xml` (paragraphs, tables, text boxes), `word/header*.xml`, `word/footer*.xml`, footnotes/endnotes/comments, and `docProps/core.xml` metadata. Merges split `<w:r><w:t>` runs per paragraph so Word's XML splitting cannot hide PII. Flags embedded `word/media/*` images as UNVERIFIED; no public output. |
+| `.xlsx` (OOXML Excel) | Full bidirectional (zero external deps) | Processes `xl/sharedStrings.xml`, worksheet `inlineStr` cells, and `docProps/core.xml` metadata while preserving formulas and numeric cells. Flags `xl/media/*` as UNVERIFIED; no public output. |
 | `.pdf`, `.png`, `.jpg`, `.webp`, `.doc`, `.xls`, `.zip`, encrypted Office docs | **Fail-Closed (`UNVERIFIED`)** | Refuses to fabricate a "clean" output when image pixels, legacy binaries, or encrypted containers cannot be verified safely offline. |
 
 ## 3. Custom Rules JSON Schema (`--rules`)
@@ -39,3 +39,5 @@
   ]
 }
 ```
+
+Placeholder examples show logical categories; actual v2 tokens include a session prefix. Encoding/formatting round trips are semantic, not byte identical.
