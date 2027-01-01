@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
@@ -37,7 +38,10 @@ def _read_docx_all_text(path: Path) -> str:
                 or low.startswith("word/footer")
                 or low == "docprops/core.xml"
             ):
-                parts.append(zf.read(name).decode("utf-8", errors="replace"))
+                xml = zf.read(name)
+                parts.append(xml.decode("utf-8", errors="replace"))
+                for para in ET.fromstring(xml).iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p"):
+                    parts.append("".join(t.text or "" for t in para.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t")))
     return "\n".join(parts)
 
 
@@ -54,7 +58,10 @@ class TestLocalDocRedactRestore(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmp = tempfile.TemporaryDirectory(prefix="ldrr-tests-")
-        cls.tmp_root = Path(cls._tmp.name)
+        # macOS may expose the system temporary directory as /var -> /private/var.
+        # These fixtures are freshly created and owned by this test, so use their
+        # physical path without weakening the production symlink guard.
+        cls.tmp_root = Path(cls._tmp.name).resolve()
         cls.ds = build_fixtures.get_synthetic_dataset()
         cls.fixtures_dir = cls.tmp_root / "脱敏测试 样例目录"
         cls.fixture_paths = build_fixtures.build_all_fixtures(cls.fixtures_dir)
@@ -250,24 +257,25 @@ class TestLocalDocRedactRestore(unittest.TestCase):
         self.assertEqual(res_pdf["files"][0]["reason_code"], "SCANNED_OR_BINARY_PDF")
         self.assertIsNone(res_pdf["files"][0]["output"])
 
-        # DOCX with embedded seal image -> WARN
+        # DOCX with embedded seal image -> UNVERIFIED and no external file
         res_media = eng.execute_redact_batch(
             inputs=[Path(self.fixture_paths["docx_with_media"])],
             out_dir=self.tmp_root / "out-media",
             vault_path=self.tmp_root / ".vault-media" / "media.vault.json",
         )
-        self.assertEqual(res_media["verdict"], "WARN")
-        self.assertEqual(res_media["files"][0]["reason_code"], "EMBEDDED_MEDIA_REVIEW_REQUIRED")
+        self.assertEqual(res_media["verdict"], "UNVERIFIED")
+        self.assertEqual(res_media["files"][0]["reason_code"], "OOXML_CONTENT_UNVERIFIED")
+        self.assertIsNone(res_media["files"][0]["output"])
 
-    def test_vault_inside_shareable_out_dir_triggers_warning(self) -> None:
+    def test_vault_inside_shareable_out_dir_refuses_write(self) -> None:
         shared_dir = self.tmp_root / "shared-out"
-        res = eng.execute_redact_batch(
-            inputs=[Path(self.fixture_paths["txt_log"])],
-            out_dir=shared_dir,
-            vault_path=shared_dir / "accidentally_inside.vault.json",
-        )
-        self.assertEqual(res["verdict"], "WARN")
-        self.assertTrue(res["vault_warnings"])
+        with self.assertRaises(ValueError):
+            eng.execute_redact_batch(
+                inputs=[Path(self.fixture_paths["txt_log"])],
+                out_dir=shared_dir,
+                vault_path=shared_dir / "accidentally_inside.vault.json",
+            )
+        self.assertFalse(shared_dir.exists())
 
     def test_independent_audit_subcommand_blocks_raw_and_passes_redacted(self) -> None:
         # Raw log file must FAIL audit (exit code 1)

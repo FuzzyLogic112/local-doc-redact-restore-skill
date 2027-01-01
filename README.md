@@ -24,8 +24,8 @@
    - 手机号 / 固话 / 国际号码 / 邮箱 / 车牌号 / 美国 SSN / IP 地址 / 常见密钥（`sk-`、`ghp_`、`AKIA`、`AIza`、JWT、PEM 私钥、含密码数据库 DSN）
    - 合同甲乙方公司名、标签后人名与住址、自定义敏感词（`--term` / `--rules`），以及 **CSV 敏感列自动跨文件共享占位符**（把 `薪资表_GBK.csv` 和 `劳动合同.docx` 一起脱敏时，同一员工和公司在两份文件里自动获得完全一致的 `[[PERSON_01]]` / `[[COMPANY_01]]`）。
 4. **真正的 Office 格式支持（纯标准库）**：
-   - **Word (`.docx`)**：覆盖正文、表格、文本框、页眉、页脚、批注、脚注及 `docProps/core.xml` 作者元数据，**自动合并 Word 拆分的 `<w:r><w:t>` XML 碎片**防止漏脱敏；若文档含嵌入图片（如公章/签名扫描图）则显式触发 `WARN` 提醒人工复核。
-   - **Excel (`.xlsx`)**：覆盖 `sharedStrings`、`inlineStr` 与元数据，**完整保留表格公式与数值**。
+   - **Word (`.docx`)**：覆盖正文、表格、文本框、页眉、页脚、批注、脚注及 `docProps/core.xml` 作者元数据，**自动合并 Word 拆分的 `<w:r><w:t>` XML 碎片**并尽量保留未命中文字的格式；图片等未验证内容拒绝外发。
+   - **Excel (`.xlsx`)**：覆盖 `sharedStrings`、`inlineStr` 与元数据，**保留普通公式与数值；字符串公式、文本缓存和敏感数值拒绝放行**。
    - **CSV / TSV**：自动识别 UTF-8 / UTF-8-BOM / **Windows GBK & GB18030**，杜绝中文乱码。
 5. **Fail-Closed 诚实安全门禁**：对**扫描件 PDF、图片（PNG/JPG）、加密 Office、旧版 `.doc`/`.xls`、压缩包**绝不虚报“0 命中 = 安全”，一律诚实拦截并标记 `UNVERIFIED`。
 6. **AI 改写稿智能还原**：还原外部 AI 修改后的文档时，自动检测 AI 误改的畸变占位符（如全角 `【COMPANY_01】`、单括号 `[company_01]`，支持 `--fix-mangled` 安全恢复）以及 AI 幻觉编造的未知占位符（如 `[[PERSON_99]]`）。
@@ -110,23 +110,31 @@ python skills\local-doc-redact-restore\scripts\redact_restore.py restore `
   --vault examples\synthetic-fixtures\dist\.redact-vault\session.vault.json `
   --fix-mangled
 
-# 4. 运行自动化回归测试（7 组全链路单测与集成测试）
+# 4. 运行自动化回归测试（全量回归与 CLI 集成测试）
 python -m unittest discover -s tests -v
 ```
 
-查看完整真实运行产出的零明文审计报告：
+查看旧版示例审计报告（新版默认隐藏文件名、路径与原值片段）：
 - **[`reports/sample-redaction-audit-report.md`](reports/sample-redaction-audit-report.md)**
 
 ---
+
+## 安全更新（Vault v2，重要兼容性说明）
+
+- PASS 不是匿名化保证：规则检测无法理解所有人名、语境、复杂编码和业务秘密。外发前必须审查实际内容、文件名和接收范围。图片、外链、批注作者、复杂自定义数据、未支持部件、不能安全改动的公式及缓存拒绝认证。普通 Word/Excel 与普通数值公式仍支持。标准预览缩略图会从副本及其关系中移除，不随还原恢复（不修改原件正文）。
+- 使用新的或空的输出目录、新报告、新映射库，映射库必须在输出目录外。显式复用同一次会话：--reuse-vault 旧文件 --vault 新文件；保留旧映射。默认拒绝既有输出、同名冲突、符号链接/目录联接和重复硬链接。副本经暂存和原子无覆盖发布，目标文件系统须支持硬链接（例如 NTFS、本地常见 Linux/macOS 文件系统）。操作时勿由其他程序编辑输入或目录。macOS 的系统临时目录可能通过 /var 映射到 /private/var，/tmp 也可能是系统别名；请在你信任且拥有的本地目录中运行（例如用户主目录下专用目录），或先用 pwd -P 确认其物理路径再显式传入。不要自动跟随不可信文件或目录的链接。映射库仍是明文，使用私密本地目录和加密磁盘保护。
+- v2 占位符附随机会话标识，例如 [[SABCDEFGHIJKLMNOP_EMAIL_01]]，AI 必须保留整个标记；原文自带的占位符也会编码并在还原时原样恢复。v1 映射无法验证批次身份，新引擎拒绝读取。旧文档优先从原件用新版重新脱敏。若必须恢复旧 AI 改稿，保存旧映射和对应文档并确认所属批次，在隔离本地私密目录，用已知匹配的旧版本仅对副本还原，逐项人工核验后再用新版脱敏。旧工具结果不得直接外发；旧映射已被覆盖时，不能保证恢复。
+- 退出码：0 仅 PASS；1 FAIL；2 WARN、UNVERIFIED 或路径/格式校验失败。任何非 PASS 的脱敏批次均不发布文档或映射。还原 WARN 仅为需检查的本地稿，不自动交付。报告仅含文件序号和统计，不包含原始路径或原值片段。
+- CSV/TSV 按字段往返，正确处理引号、逗号、换行，统一输出 UTF-8，不承诺字节完全相同。DOCX 保留未命中文字的 run 格式，敏感替换跨度内样式可能变化；真实 Office/WPS 打开及公式计算仍需独立验收。
 
 ## 支持范围与安全边界
 
 | 格式 / 场景 | 处理方式 | 状态结论 |
 |---|---|---|
-| `.txt` / `.md` / `.log` / `.json` / `.yaml` / `.env` / `.xml` / `.html` | 完整双向脱敏 + 二次残留审计 + 无损还原 | `PASS` |
+| `.txt` / `.md` / `.log` / `.json` / `.yaml` / `.env` / `.xml` / `.html` | 双向文本变换 + 二次残留审计（不保证结构化语法或字节级保真） | `PASS` |
 | `.csv` / `.tsv`（UTF-8 / UTF-8-BOM / **GBK / GB18030**） | 自动编码识别 + 敏感列跨文件共享占位符 + 还原 | `PASS` |
-| `.docx`（正文、表格、页眉页脚、批注、文本框、元数据、拆分 XML run） | 纯标准库保排版脱敏/还原；含嵌入图片（公章/签名）显式提醒 | `PASS` / `WARN` |
-| `.xlsx`（`sharedStrings`、`inlineStr`、元数据、公式保真） | 纯标准库保公式脱敏/还原；含嵌入图片显式提醒 | `PASS` / `WARN` |
+| `.docx`（正文、表格、页眉页脚、批注、文本框、元数据、拆分 XML run） | 按 run 变换；图片/外链/未知组件禁止外发 | `PASS` / `UNVERIFIED` / `FAIL` |
+| `.xlsx`（`sharedStrings`、`inlineStr`、元数据、公式保真） | 保留普通数值公式；图像、文本公式及未知组件禁止外发 | `PASS` / `UNVERIFIED` / `FAIL` |
 | 扫描件 `.pdf`、图片（`.png`/`.jpg`）、加密 Office、`.doc`/`.xls`、`.zip` | **Fail-Closed 拦截**，拒绝虚报安全，建议先本地 OCR 或转换 | `UNVERIFIED` |
 
 ---
