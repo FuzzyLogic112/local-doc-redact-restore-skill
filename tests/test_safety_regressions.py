@@ -139,6 +139,40 @@ class SafetyTests(unittest.TestCase):
         self.cli("redact",a,alias,"--out-dir",self.root/"new","--vault",self.root/"v.json",expect=2)
         self.assertEqual(a.read_text(),"original")
 
+    def test_directory_symlink_is_refused_but_trusted_physical_path_works(self):
+        physical = self.root / "physical"
+        physical.mkdir()
+        alias = self.root / "alias-dir"
+        try:
+            alias.symlink_to(physical, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("Host does not permit creating directory symlinks")
+        doc = self.file("physical/original.txt", "safe synthetic contact qa@example.invalid")
+        before = doc.read_bytes()
+        self.cli("redact", alias / "original.txt", "--out-dir", self.root/"bad",
+                 "--vault", self.root/"bad.json", expect=2)
+        self.cli("redact", doc, "--out-dir", alias/"share",
+                 "--vault", self.root/"bad2.json", expect=2)
+        self.assertFalse((physical/"share").exists())
+        self.assertFalse((self.root/"bad.json").exists())
+        self.assertFalse((self.root/"bad2.json").exists())
+        self.assertEqual(doc.read_bytes(), before)
+        self.redact(doc.resolve(), "approved")
+        self.assertTrue((self.root/"approved"/"original.redacted.txt").is_file())
+
+    def test_file_symlink_is_not_treated_as_an_independent_input(self):
+        source = self.file("original.txt", "original synthetic")
+        alias = self.root/"shortcut.txt"
+        try:
+            alias.symlink_to(source)
+        except (OSError, NotImplementedError):
+            self.skipTest("Host does not permit creating file symlinks")
+        self.cli("redact", alias, "--out-dir", self.root/"bad-file",
+                 "--vault", self.root/"bad-file.json", expect=2)
+        self.assertEqual(source.read_text(), "original synthetic")
+        self.assertFalse((self.root/"bad-file").exists())
+        self.assertFalse((self.root/"bad-file.json").exists())
+
     def test_run_formatting_untouched_text_roundtrip(self):
         base = self.fixture("docx")
         p = self.root/"format.docx"

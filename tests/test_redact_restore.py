@@ -58,7 +58,10 @@ class TestLocalDocRedactRestore(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmp = tempfile.TemporaryDirectory(prefix="ldrr-tests-")
-        cls.tmp_root = Path(cls._tmp.name)
+        # macOS may expose the system temporary directory as /var -> /private/var.
+        # These fixtures are freshly created and owned by this test, so use their
+        # physical path without weakening the production symlink guard.
+        cls.tmp_root = Path(cls._tmp.name).resolve()
         cls.ds = build_fixtures.get_synthetic_dataset()
         cls.fixtures_dir = cls.tmp_root / "脱敏测试 样例目录"
         cls.fixture_paths = build_fixtures.build_all_fixtures(cls.fixtures_dir)
