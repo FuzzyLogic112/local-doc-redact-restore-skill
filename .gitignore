@@ -1,0 +1,20 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Local vaults & generated outputs (NEVER commit vaults!)
+.redact-vault/
+*.vault.json
+examples/synthetic-fixtures/dist/
+*.redacted.*
+*.restored.*
+tmp/
+.tmp/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
