@@ -2,6 +2,8 @@
 name: local-doc-redact-restore
 description: Use when the user wants to locally redact, mask, or anonymize sensitive documents (contracts, payroll CSVs, Word DOCX, Excel XLSX, logs, notes) before sending them to an external AI or sharing publicly, or restore real names and values back into AI-edited outputs — 适用于发给 AI 或外发前本地文档脱敏、隐私打码、残留检查及收到回复后一键还原场景.
 license: MIT
+metadata:
+  version: "0.1.1"
 compatibility: Cross-platform (Windows, macOS, Linux) with Python 3.9+ and zero third-party dependencies; includes a Windows PowerShell 5.1+ UTF-8 wrapper.
 ---
 
