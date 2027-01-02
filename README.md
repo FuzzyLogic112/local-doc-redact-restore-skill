@@ -131,8 +131,9 @@ python -m unittest discover -s tests -v
 
 | 格式 / 场景 | 处理方式 | 状态结论 |
 |---|---|---|
-| `.txt` / `.md` / `.log` / `.json` / `.yaml` / `.env` / `.xml` / `.html` | 双向文本变换 + 二次残留审计（不保证结构化语法或字节级保真） | `PASS` |
-| `.csv` / `.tsv`（UTF-8 / UTF-8-BOM / **GBK / GB18030**） | 自动编码识别 + 敏感列跨文件共享占位符 + 还原 | `PASS` |
+| `.json` | 结构化 JSON 字段级双向脱敏 + 同规则独立残留审计（语法损坏显式报 `JSON_PARSE_ERROR`） | `PASS` / `UNVERIFIED` / `FAIL` |
+| `.env`（含纯 `.env` 点文件） / `.txt` / `.md` / `.log` / `.yaml` / `.xml` / `.html` | 双向变换 + 词边界防误伤（如 `Ann` 不误改 `Annual`；`secrets_only` 保留姓名等个人信息） | `PASS` / `FAIL` |
+| `.csv` / `.tsv`（UTF-8 / UTF-8-BOM / **GBK / GB18030**） | 自动编码识别 + `redact` 与独立 `audit` 共用敏感列规则（独立 `audit` 不生成映射库） + 还原 | `PASS` / `UNVERIFIED` / `FAIL` |
 | `.docx`（正文、表格、页眉页脚、批注、文本框、元数据、拆分 XML run） | 按 run 变换；图片/外链/未知组件禁止外发 | `PASS` / `UNVERIFIED` / `FAIL` |
 | `.xlsx`（`sharedStrings`、`inlineStr`、元数据、公式保真） | 保留普通数值公式；图像、文本公式及未知组件禁止外发 | `PASS` / `UNVERIFIED` / `FAIL` |
 | 扫描件 `.pdf`、图片（`.png`/`.jpg`）、加密 Office、`.doc`/`.xls`、`.zip` | **Fail-Closed 拦截**，拒绝虚报安全，建议先本地 OCR 或转换 | `UNVERIFIED` |
