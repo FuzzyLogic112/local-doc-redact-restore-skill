@@ -54,9 +54,11 @@ FUZZY_PLACEHOLDER_RE = re.compile(
 )
 
 TEXT_EXTENSIONS = {
-    ".txt", ".md", ".markdown", ".log", ".json", ".yaml", ".yml",
-    ".env", ".ini", ".cfg", ".toml", ".xml", ".html", ".htm", ".sql",
+    ".txt", ".md", ".markdown", ".log", ".yaml", ".yml",
+    ".ini", ".cfg", ".toml", ".xml", ".html", ".htm", ".sql",
 }
+JSON_EXTENSIONS = {".json"}
+ENV_EXTENSIONS = {".env"}
 CSV_EXTENSIONS = {".csv", ".tsv"}
 DOCX_EXTENSIONS = {".docx"}
 XLSX_EXTENSIONS = {".xlsx"}
@@ -79,14 +81,110 @@ UNSUPPORTED_BINARY_EXTENSIONS = {
 
 # CSV header keywords that trigger automatic entity seeding across files in a session
 CSV_ENTITY_COLUMNS: List[Tuple[re.Pattern, str]] = [
-    (re.compile(r"^(姓名|员工姓名|联系人|收件人|法定代表人|甲方代表|乙方代表|客户姓名|员工|name|full[_\s]?name|employee|contact)$", re.IGNORECASE), "PERSON"),
-    (re.compile(r"^(公司|公司名称|单位|单位名称|企业名称|客户名称|供应商|甲方|乙方|company|organization|employer|vendor)$", re.IGNORECASE), "COMPANY"),
-    (re.compile(r"^(地址|住址|住所|通讯地址|收货地址|家庭住址|address|street)$", re.IGNORECASE), "ADDRESS"),
-    (re.compile(r"^(身份证|身份证号|证件号|id[_\s]?card|id[_\s]?number|national[_\s]?id)$", re.IGNORECASE), "ID_CARD"),
-    (re.compile(r"^(手机|手机号|联系电话|电话|phone|mobile|tel)$", re.IGNORECASE), "PHONE"),
-    (re.compile(r"^(银行卡|银行卡号|银行账号|收款账号|账号|bank[_\s]?card|bank[_\s]?account|account[_\s]?no)$", re.IGNORECASE), "BANK_CARD"),
-    (re.compile(r"^(邮箱|电子邮箱|email|e-mail)$", re.IGNORECASE), "EMAIL"),
+    (re.compile(r"^(姓名|员工姓名|真实姓名|联系人|紧急联系人|收件人|法定代表人|法人代表|甲方代表|乙方代表|客户姓名|签字人|经办人|负责人|户名|员工|name|full[_\s]?name|real[_\s]?name|first[_\s]?name|last[_\s]?name|user[_\s]?name|owner[_\s]?name|employee(?:[_\s]?name)?|customer[_\s]?name|client[_\s]?name|contact(?:[_\s]?(?:name|person))?|recipient(?:[_\s]?name)?|signer(?:[_\s]?name)?)$", re.IGNORECASE), "PERSON"),
+    (re.compile(r"^(公司|公司名称|单位|单位名称|企业名称|客户名称|供应商|供应商名称|用人单位|开户单位|甲方|乙方|company(?:[_\s]?name)?|organization(?:[_\s]?name)?|org[_\s]?name|employer(?:[_\s]?name)?|vendor(?:[_\s]?name)?|supplier(?:[_\s]?name)?|merchant[_\s]?name|enterprise[_\s]?name)$", re.IGNORECASE), "COMPANY"),
+    (re.compile(r"^(地址|住址|住所|通讯地址|联系地址|收货地址|家庭住址|注册地址|办公地址|address|street(?:[_\s]?address)?|(?:home|mailing|shipping|billing|office|registered|residential|contact)[_\s]?address)$", re.IGNORECASE), "ADDRESS"),
+    (re.compile(r"^(身份证|身份证号|身份证号码|证件号|证件号码|护照号|id[_\s]?card|id[_\s]?number|id[_\s]?no|national[_\s]?id|citizen[_\s]?id|identity[_\s]?number|passport(?:[_\s]?(?:no|number))?)$", re.IGNORECASE), "ID_CARD"),
+    (re.compile(r"^(手机|手机号|手机号码|联系电话|电话|电话号码|座机|phone(?:[_\s]?(?:number|no))?|mobile(?:[_\s]?(?:phone|number))?|telephone|tel|cellphone|(?:contact|owner|user)[_\s]?phone)$", re.IGNORECASE), "PHONE"),
+    (re.compile(r"^(银行卡|银行卡号|银行账号|收款账号|账号|卡号|bank[_\s]?card|bank[_\s]?account|account[_\s]?(?:no|number)|card[_\s]?(?:no|number)|credit[_\s]?card|iban)$", re.IGNORECASE), "BANK_CARD"),
+    (re.compile(r"^(邮箱|电子邮箱|联系邮箱|email|e-mail|email[_\s]?address|(?:work|personal|contact|owner|user)[_\s]?email)$", re.IGNORECASE), "EMAIL"),
+    (re.compile(r"^(车牌|车牌号|车牌号码|plate|license[_\s]?plate|plate[_\s]?number|vehicle[_\s]?plate)$", re.IGNORECASE), "PLATE"),
+    (re.compile(r"^(统一社会信用代码|社会信用代码|税号|uscc|unified[_\s]?social[_\s]?credit[_\s]?code|credit[_\s]?code|tax[_\s]?id)$", re.IGNORECASE), "USCC"),
+    (re.compile(r"^(ssn|us[_\s]?ssn|social[_\s]?security[_\s]?number)$", re.IGNORECASE), "SSN"),
 ]
+
+NON_SECRET_FIELD_NAMES = {
+    "tokens", "max_tokens", "min_tokens", "total_tokens", "prompt_tokens",
+    "completion_tokens", "input_tokens", "output_tokens", "estimated_tokens",
+    "cached_tokens", "reasoning_tokens", "token_count", "token_limit",
+    "token_budget", "token_usage", "tokenizer", "token_type",
+    "secret_enabled", "has_password", "is_secret", "password_required",
+    "password_policy", "password_min_length", "password_max_length",
+    "key_id", "public_key", "pubkey", "ssh_public_key",
+}
+NON_SECRET_FIELD_SUFFIXES = (
+    "_token_count", "_tokens_count", "_max_tokens", "_min_tokens",
+    "_token_limit", "_policy", "_min_length", "_max_length",
+    "_required", "_enabled", "_disabled", "_expired",
+    "_algorithm", "_expires_at", "_expires_in", "_ttl",
+)
+EXACT_SECRET_FIELD_NAMES = {
+    "password", "passwd", "pwd", "passphrase", "passcode", "secret",
+    "api_key", "apikey", "secret_key", "private_key", "access_key",
+    "secret_access_key", "encryption_key", "signing_key", "master_key",
+    "auth_key", "client_secret", "app_secret", "jwt_secret",
+    "webhook_secret", "signing_secret", "shared_secret", "consumer_secret",
+    "mfa_secret", "totp_secret", "token", "access_token", "refresh_token",
+    "id_token", "auth_token", "bearer_token", "session_token", "api_token",
+    "bot_token", "csrf_token", "oauth_token", "webhook_token",
+    "personal_access_token", "pat", "authorization", "proxy_authorization",
+    "auth_header", "x_api_key", "credential", "credentials",
+    "connection_string", "conn_str", "conn_string", "dsn",
+    "database_url", "db_url", "redis_url", "mongo_url", "mongodb_url",
+    "amqp_url", "pin", "pin_code", "otp", "otp_code", "totp",
+    "verification_code", "verify_code", "security_code", "cvv", "cvc",
+}
+SECRET_FIELD_SUFFIXES = (
+    "_password", "_passwd", "_pwd", "_passphrase", "_passcode", "_secret",
+    "_api_key", "_apikey", "_secret_key", "_private_key", "_access_key",
+    "_encryption_key", "_signing_key", "_master_key", "_auth_key",
+    "_token", "_pat", "_credentials", "_credential",
+    "_connection_string", "_dsn", "_otp", "_pin",
+)
+CN_SECRET_FIELD_RE = re.compile(r"(?:密码|口令|密钥|私钥|访问令牌|接口令牌|安全令牌|验证码|安全码)$")
+CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+ENV_ASSIGN_RE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_.\-]*)(\s*=\s*)(.*)$")
+
+
+def _normalize_field_identifier(raw_name: str) -> str:
+    cleaned = raw_name.strip().strip("\"'")
+    if not cleaned:
+        return ""
+    s = CAMEL_BOUNDARY_RE.sub(r"\1_\2", cleaned)
+    s = re.sub(r"[\s\-\./]+", "_", s)
+    return re.sub(r"_+", "_", s).strip("_").lower()
+
+
+def classify_sensitive_field_name(field_name: str, mode: str = "pii") -> Optional[str]:
+    """Shared structured field/column classifier for JSON, CSV, and .env."""
+    if not isinstance(field_name, str):
+        return None
+    raw_clean = field_name.strip().strip("\"'")
+    if not raw_clean:
+        return None
+    norm = _normalize_field_identifier(raw_clean)
+
+    # 1. Secret / credential fields (active in both secrets_only and pii modes)
+    if norm not in NON_SECRET_FIELD_NAMES and not norm.endswith(NON_SECRET_FIELD_SUFFIXES):
+        if (
+            norm in EXACT_SECRET_FIELD_NAMES
+            or norm.endswith(SECRET_FIELD_SUFFIXES)
+            or CN_SECRET_FIELD_RE.search(raw_clean) is not None
+        ):
+            return "SECRET"
+
+    if mode == "secrets_only":
+        return None
+
+    # 2. PII fields (active only when mode != 'secrets_only')
+    for candidate in (raw_clean, norm):
+        if not candidate:
+            continue
+        for pat, cat in CSV_ENTITY_COLUMNS:
+            if pat.match(candidate):
+                return cat
+    return None
+
+
+def classify_file_extension(path: Path) -> str:
+    """Resolve logical file extension, supporting dotfiles such as '.env' and '.env.redacted'."""
+    raw_ext = path.suffix.lower()
+    if raw_ext in (UNSUPPORTED_BINARY_EXTENSIONS.keys() | DOCX_EXTENSIONS | XLSX_EXTENSIONS | CSV_EXTENSIONS | JSON_EXTENSIONS):
+        return raw_ext
+    low_name = path.name.lower()
+    if low_name == ".env" or low_name.startswith(".env.") or raw_ext == ".env":
+        return ".env"
+    return raw_ext
 
 # Contextual label-value patterns in Chinese & English documents
 LABEL_PATTERNS: List[Tuple[str, re.Pattern]] = [
@@ -148,7 +246,7 @@ SECRET_PATTERNS: List[re.Pattern] = [
     re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
     re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:\s/@]+:[^@\s/]+@[^\s'\"`<>]+", re.IGNORECASE),
     re.compile(r"(?i)(?:Bearer\s+)([A-Za-z0-9\-._~+/]{24,}=*)"),
-    re.compile(r"(?i)\b(?:api[_\-]?key|access[_\-]?token|secret[_\-]?key|client[_\-]?secret|password|passwd|pwd)\s*[:=]\s*['\"]?([A-Za-z0-9!@#$%^&*_\-+=/.]{8,})['\"]?"),
+    re.compile(r"(?i)(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9_]*_)?(?:api[_\-]?key|access[_\-]?token|refresh[_\-]?token|auth[_\-]?token|secret[_\-]?key|client[_\-]?secret|jwt[_\-]?secret|app[_\-]?secret|private[_\-]?key|password|passwd|pwd|passphrase)['\"]?\s*[:=]\s*['\"]?([A-Za-z0-9!@#$%^&*_\-+=/.]{8,})['\"]?"),
 ]
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
@@ -453,13 +551,29 @@ def find_entities_in_text(
     return found
 
 
+def _boundary_escaped_value(raw: str) -> str:
+    """Escape a vault literal with ASCII alphanumeric boundaries so short names (e.g. 'Ann') never match 'Annual'."""
+    esc = re.escape(raw)
+    if raw[0].isascii() and raw[0].isalnum():
+        esc = r"(?<![A-Za-z0-9])" + esc
+    if raw[-1].isascii() and raw[-1].isalnum():
+        esc = esc + r"(?![A-Za-z0-9])"
+    return esc
+
+
+def _value_present_in_text(raw: str, text: str) -> bool:
+    if not raw or raw not in text:
+        return False
+    return re.search(_boundary_escaped_value(raw), text) is not None
+
+
 def apply_redaction_to_text(
     text: str,
     vault: RedactionVault,
     mode: str = "pii",
     strict: bool = False,
 ) -> Tuple[str, Dict[str, int]]:
-    """Detect entities, register in vault, and replace longest-match-first."""
+    """Detect entities, register in vault, and replace longest-match-first with word-boundary safety."""
     if not text:
         return text, {}
 
@@ -475,11 +589,11 @@ def apply_redaction_to_text(
     # Longest-match-first replacement prevents substring collisions
     ordered_values = sorted(vault.value_to_token.keys(), key=len, reverse=True)
     # Filter to values actually present in text for speed
-    present = [v for v in ordered_values if v in text]
+    present = [v for v in ordered_values if v and v in text]
     if not present:
         return text, {}
 
-    pattern = re.compile("|".join(re.escape(v) for v in present))
+    pattern = re.compile("|".join(_boundary_escaped_value(v) for v in present))
     hit_counts: Dict[str, int] = {}
 
     def _sub(match: re.Match) -> str:
@@ -564,7 +678,7 @@ def residual_audit_text(
     leaked_vault_entries: List[Dict[str, str]] = []
     if vault is not None:
         for raw, tok in vault.value_to_token.items():
-            if raw and raw in inspect_text:
+            if raw and _value_present_in_text(raw, inspect_text):
                 cat = vault.token_to_category[tok]
                 leaked_vault_entries.append(
                     {"token": tok, "category": cat, "masked_preview": mask_preview(raw, cat)}
@@ -590,36 +704,130 @@ def residual_audit_text(
     }
 
 
+def _merge_residual_audits(
+    base_audits: Sequence[Dict[str, Any]],
+    structured_hits: Sequence[Tuple[str, str]] = (),
+) -> Dict[str, Any]:
+    leaked_by_tok: Dict[str, Dict[str, str]] = {}
+    residual_entries: List[Dict[str, str]] = []
+    seen_struct: Set[Tuple[str, str]] = set()
+
+    for a in base_audits:
+        for item in a.get("leaked_vault_entries", []):
+            leaked_by_tok.setdefault(item["token"], item)
+        residual_entries.extend(a.get("residual_detected", []))
+
+    for raw, cat in structured_hits:
+        clean = raw.strip()
+        if not clean or PLACEHOLDER_RE.fullmatch(clean):
+            continue
+        key = (cat, clean)
+        if key not in seen_struct:
+            seen_struct.add(key)
+            residual_entries.append({"category": cat, "masked_preview": mask_preview(clean, cat)})
+
+    leaked_list = list(leaked_by_tok.values())
+    clean_flag = (len(leaked_list) == 0) and (len(residual_entries) == 0)
+    return {
+        "clean": clean_flag,
+        "leaked_vault_count": len(leaked_list),
+        "leaked_vault_entries": leaked_list,
+        "residual_detected_count": len(residual_entries),
+        "residual_detected": residual_entries,
+    }
+
+
+def _redact_field_string(
+    raw: str,
+    category: str,
+    vault: RedactionVault,
+    hit_totals: Dict[str, int],
+) -> str:
+    stripped = raw.strip()
+    if not stripped or PLACEHOLDER_RE.fullmatch(stripped):
+        return raw
+    tok = vault.get_or_create_token(stripped, category)
+    actual_cat = vault.token_to_category[tok]
+    hit_totals[actual_cat] = hit_totals.get(actual_cat, 0) + 1
+    start = raw.find(stripped)
+    end = start + len(stripped)
+    return raw[:start] + tok + raw[end:]
+
+
 # ---------------------------------------------------------------------------
-# Format-specific handlers (CSV, DOCX, XLSX, Plain Text) — Zero Dependencies
+# Format-specific handlers (CSV, JSON, ENV, DOCX, XLSX, Plain Text)
 # ---------------------------------------------------------------------------
 
-def seed_vault_from_csv(path: Path, vault: RedactionVault) -> Tuple[str, List[str]]:
-    """Pre-scan CSV columns matching known PII headers to seed cross-file entity vault."""
-    raw_bytes = path.read_bytes()
-    enc = detect_text_encoding(raw_bytes)
-    text = raw_bytes.decode(enc, errors="strict")
-    delim = "\t" if path.suffix.lower() == ".tsv" else ","
-    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delim, strict=True)
-    rows = list(reader)
+def classify_csv_columns(headers: Sequence[str], mode: str = "pii") -> Dict[int, str]:
+    """Identify sensitive CSV columns using the shared field classification rules."""
+    col_categories: Dict[int, str] = {}
+    for idx, header in enumerate(headers):
+        cat = classify_sensitive_field_name(header, mode=mode)
+        if cat is not None:
+            col_categories[idx] = cat
+    return col_categories
+
+
+def seed_vault_from_csv(path: Path, vault: RedactionVault, mode: str = "pii") -> Tuple[str, List[str]]:
+    """Pre-scan CSV columns matching sensitive headers to seed cross-file entity vault."""
+    try:
+        raw_bytes = path.read_bytes()
+        enc = detect_text_encoding(raw_bytes)
+        text = raw_bytes.decode(enc, errors="strict")
+        delim = "\t" if path.suffix.lower() == ".tsv" else ","
+        rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim, strict=True))
+    except (ValueError, UnicodeDecodeError, csv.Error):
+        return "unknown", []
     seeded_cols: List[str] = []
     if not rows:
         return enc, seeded_cols
     headers = [h.strip() for h in rows[0]]
-    col_categories: Dict[int, str] = {}
-    for idx, header in enumerate(headers):
-        for pat, cat in CSV_ENTITY_COLUMNS:
-            if pat.match(header):
-                col_categories[idx] = cat
-                seeded_cols.append(f"{header}->{cat}")
-                break
+    col_categories = classify_csv_columns(headers, mode=mode)
+    for idx, cat in sorted(col_categories.items()):
+        seeded_cols.append(f"{headers[idx]}->{cat}")
     for row in rows[1:]:
         for idx, cat in col_categories.items():
             if idx < len(row):
                 cell = row[idx].strip()
-                if len(cell) >= 1:
+                if len(cell) >= 1 and not PLACEHOLDER_RE.fullmatch(cell):
                     vault.get_or_create_token(cell, cat)
     return enc, seeded_cols
+
+
+def audit_csv_file(
+    src: Path,
+    vault: Optional[RedactionVault],
+    mode: str,
+    strict: bool,
+) -> Dict[str, Any]:
+    """Audit CSV using the same sensitive column rules as redaction without generating a vault."""
+    try:
+        raw_bytes = src.read_bytes()
+        enc = detect_text_encoding(raw_bytes)
+        text = raw_bytes.decode(enc, errors="strict")
+        delim = "\t" if src.suffix.lower() == ".tsv" else ","
+        rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim, strict=True))
+    except (ValueError, UnicodeDecodeError, csv.Error):
+        return {
+            "unverified": True,
+            "reason_code": "CSV_PARSE_ERROR",
+            "reason": "CSV encoding or syntax could not be parsed cleanly.",
+        }
+
+    cell_audits: List[Dict[str, Any]] = []
+    structured_hits: List[Tuple[str, str]] = []
+    col_categories = classify_csv_columns([h.strip() for h in rows[0]], mode=mode) if rows else {}
+
+    for r_idx, row in enumerate(rows):
+        for c_idx, cell in enumerate(row):
+            if cell:
+                cell_audits.append(residual_audit_text(cell, vault=vault, mode=mode, strict=strict))
+            if r_idx >= 1 and c_idx in col_categories:
+                stripped = cell.strip()
+                if stripped and not PLACEHOLDER_RE.fullmatch(stripped):
+                    structured_hits.append((stripped, col_categories[c_idx]))
+
+    return {"residual_audit": _merge_residual_audits(cell_audits, structured_hits)}
 
 
 def redact_csv_file(
@@ -629,20 +837,32 @@ def redact_csv_file(
     mode: str,
     strict: bool,
 ) -> Dict[str, Any]:
-    raw_bytes = src.read_bytes()
-    enc = detect_text_encoding(raw_bytes)
-    text = raw_bytes.decode(enc, errors="strict")
-    delim = "\t" if src.suffix.lower() == ".tsv" else ","
-    rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim, strict=True))
+    try:
+        raw_bytes = src.read_bytes()
+        enc = detect_text_encoding(raw_bytes)
+        text = raw_bytes.decode(enc, errors="strict")
+        delim = "\t" if src.suffix.lower() == ".tsv" else ","
+        rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim, strict=True))
+    except (ValueError, UnicodeDecodeError, csv.Error):
+        return {
+            "unverified": True,
+            "reason_code": "CSV_PARSE_ERROR",
+            "reason": "CSV encoding or syntax could not be parsed cleanly.",
+        }
+
+    col_categories = classify_csv_columns([h.strip() for h in rows[0]], mode=mode) if rows else {}
     hit_totals: Dict[str, int] = {}
     out_rows: List[List[str]] = []
 
     for r_idx, row in enumerate(rows):
         new_row: List[str] = []
-        for cell in row:
-            red_cell, hits = apply_redaction_to_text(cell, vault, mode=mode, strict=strict)
-            for k, v in hits.items():
-                hit_totals[k] = hit_totals.get(k, 0) + v
+        for c_idx, cell in enumerate(row):
+            if r_idx >= 1 and c_idx in col_categories and cell.strip():
+                red_cell = _redact_field_string(cell, col_categories[c_idx], vault, hit_totals)
+            else:
+                red_cell, hits = apply_redaction_to_text(cell, vault, mode=mode, strict=strict)
+                for k, v in hits.items():
+                    hit_totals[k] = hit_totals.get(k, 0) + v
             new_row.append(red_cell)
         out_rows.append(new_row)
 
@@ -652,14 +872,341 @@ def redact_csv_file(
     out_text = buf.getvalue()
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(out_text.encode("utf-8"))
-    audit = residual_audit_text(out_text, vault=vault, mode=mode, strict=strict)
+    audit_info = audit_csv_file(dst, vault=vault, mode=mode, strict=strict)
+    if audit_info.get("unverified"):
+        return audit_info
     return {
         "encoding_detected": enc,
         "output_encoding": "utf-8",
         "rows": len(rows),
         "hits": hit_totals,
         "warnings": [],
-        "residual_audit": audit,
+        "residual_audit": audit_info["residual_audit"],
+    }
+
+
+def _collect_json_sensitive_values(
+    node: Any,
+    mode: str,
+    strict: bool,
+    inherited_cat: Optional[str] = None,
+) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """Walk parsed JSON AST and return (structured_field_hits, all_strings_for_text_scan)."""
+    structured_hits: List[Tuple[str, str]] = []
+    all_strings: List[str] = []
+
+    if isinstance(node, dict):
+        for k, v in node.items():
+            key_str = str(k)
+            all_strings.append(key_str)
+            cat = classify_sensitive_field_name(key_str, mode=mode)
+            sub_hits, sub_strings = _collect_json_sensitive_values(v, mode, strict, inherited_cat=cat)
+            structured_hits.extend(sub_hits)
+            all_strings.extend(sub_strings)
+    elif isinstance(node, list):
+        for item in node:
+            sub_hits, sub_strings = _collect_json_sensitive_values(item, mode, strict, inherited_cat=inherited_cat)
+            structured_hits.extend(sub_hits)
+            all_strings.extend(sub_strings)
+    elif isinstance(node, str):
+        all_strings.append(node)
+        if inherited_cat is not None:
+            stripped = node.strip()
+            if stripped and not PLACEHOLDER_RE.fullmatch(stripped):
+                structured_hits.append((stripped, inherited_cat))
+    elif isinstance(node, (int, float)) and not isinstance(node, bool):
+        if inherited_cat in {"SECRET", "ID_CARD", "PHONE", "BANK_CARD", "SSN"}:
+            structured_hits.append((str(node), inherited_cat))
+
+    return structured_hits, all_strings
+
+
+def seed_vault_from_json(path: Path, vault: RedactionVault, mode: str = "pii", strict: bool = False) -> None:
+    """Pre-seed structured sensitive fields from valid JSON inputs before cross-file redaction."""
+    try:
+        raw_bytes = path.read_bytes()
+        enc = detect_text_encoding(raw_bytes)
+        parsed = json.loads(raw_bytes.decode(enc, errors="strict"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return
+    structured_hits, _ = _collect_json_sensitive_values(parsed, mode=mode, strict=strict)
+    for raw_val, cat in structured_hits:
+        vault.get_or_create_token(raw_val, cat)
+
+
+def audit_json_file(
+    src: Path,
+    vault: Optional[RedactionVault],
+    mode: str,
+    strict: bool,
+) -> Dict[str, Any]:
+    """Audit JSON structurally using the exact same field rules as redaction."""
+    try:
+        raw_bytes = src.read_bytes()
+        enc = detect_text_encoding(raw_bytes)
+        text = raw_bytes.decode(enc, errors="strict")
+    except (ValueError, UnicodeDecodeError):
+        return {
+            "unverified": True,
+            "reason_code": "JSON_PARSE_ERROR",
+            "reason": "JSON file text encoding could not be decoded cleanly.",
+        }
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return {
+            "unverified": True,
+            "reason_code": "JSON_PARSE_ERROR",
+            "reason": f"JSON parse failed at line {exc.lineno}, column {exc.colno}.",
+        }
+
+    structured_hits, all_strings = _collect_json_sensitive_values(parsed, mode=mode, strict=strict)
+    leaf_audits = [residual_audit_text(s, vault=vault, mode=mode, strict=strict) for s in all_strings if s]
+    return {"residual_audit": _merge_residual_audits(leaf_audits, structured_hits)}
+
+
+def redact_json_file(
+    src: Path,
+    dst: Path,
+    vault: RedactionVault,
+    mode: str,
+    strict: bool,
+) -> Dict[str, Any]:
+    try:
+        raw_bytes = src.read_bytes()
+        enc = detect_text_encoding(raw_bytes)
+        text = raw_bytes.decode(enc, errors="strict")
+    except (ValueError, UnicodeDecodeError):
+        return {
+            "unverified": True,
+            "reason_code": "JSON_PARSE_ERROR",
+            "reason": "JSON file text encoding could not be decoded cleanly.",
+        }
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return {
+            "unverified": True,
+            "reason_code": "JSON_PARSE_ERROR",
+            "reason": f"JSON parse failed at line {exc.lineno}, column {exc.colno}.",
+        }
+
+    # Pass 1: Discover all structured field values & inline entities across the whole JSON tree
+    structured_hits, all_strings = _collect_json_sensitive_values(parsed, mode=mode, strict=strict)
+    for s in all_strings:
+        for literal in FUZZY_PLACEHOLDER_RE.finditer(s):
+            vault.get_or_create_token(literal.group(0), "LITERAL")
+    for raw_val, cat in structured_hits:
+        vault.get_or_create_token(raw_val, cat)
+    for s in all_strings:
+        for raw_val, cat in find_entities_in_text(s, mode=mode, strict=strict):
+            vault.get_or_create_token(raw_val, cat)
+
+    hit_totals: Dict[str, int] = {}
+
+    def _transform_node(node: Any, inherited_cat: Optional[str] = None) -> Any:
+        if isinstance(node, dict):
+            new_dict: Dict[str, Any] = {}
+            for k, v in node.items():
+                key_str = str(k)
+                red_key, k_hits = apply_redaction_to_text(key_str, vault, mode=mode, strict=strict)
+                for hk, hv in k_hits.items():
+                    hit_totals[hk] = hit_totals.get(hk, 0) + hv
+                cat = classify_sensitive_field_name(key_str, mode=mode)
+                new_dict[red_key] = _transform_node(v, inherited_cat=cat)
+            return new_dict
+        if isinstance(node, list):
+            return [_transform_node(item, inherited_cat=inherited_cat) for item in node]
+        if isinstance(node, str):
+            if inherited_cat is not None and node.strip():
+                return _redact_field_string(node, inherited_cat, vault, hit_totals)
+            red_val, v_hits = apply_redaction_to_text(node, vault, mode=mode, strict=strict)
+            for hk, hv in v_hits.items():
+                hit_totals[hk] = hit_totals.get(hk, 0) + hv
+            return red_val
+        if isinstance(node, (int, float)) and not isinstance(node, bool):
+            if inherited_cat in {"SECRET", "ID_CARD", "PHONE", "BANK_CARD", "SSN"}:
+                return _redact_field_string(str(node), inherited_cat, vault, hit_totals)
+        return node
+
+    redacted_obj = _transform_node(parsed)
+    out_text = json.dumps(redacted_obj, ensure_ascii=False, indent=2) + "\n"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(out_text.encode("utf-8"))
+    audit_info = audit_json_file(dst, vault=vault, mode=mode, strict=strict)
+    if audit_info.get("unverified"):
+        return audit_info
+    return {
+        "encoding_detected": enc,
+        "output_encoding": "utf-8",
+        "hits": hit_totals,
+        "warnings": [],
+        "residual_audit": audit_info["residual_audit"],
+    }
+
+
+def restore_json_file(
+    src: Path,
+    dst: Path,
+    vault: RedactionVault,
+    fix_mangled: bool,
+) -> Dict[str, Any]:
+    try:
+        raw_bytes = src.read_bytes()
+        enc = detect_text_encoding(raw_bytes)
+        text = raw_bytes.decode(enc, errors="strict")
+        parsed = json.loads(text)
+    except (ValueError, UnicodeDecodeError):
+        return {"unverified": True, "reason_code": "JSON_PARSE_ERROR", "reason": "Invalid JSON encoding."}
+    except json.JSONDecodeError as exc:
+        return {
+            "unverified": True,
+            "reason_code": "JSON_PARSE_ERROR",
+            "reason": f"JSON parse failed at line {exc.lineno}, column {exc.colno}.",
+        }
+
+    agg_counts: Dict[str, int] = {}
+    agg_unknown: Set[str] = set()
+    agg_mangled: List[Dict[str, str]] = []
+    agg_leftover: Set[str] = set()
+
+    def _restore_str(s: str) -> str:
+        restored, st = apply_restore_to_text(s, vault, fix_mangled=fix_mangled)
+        for k, n in st["restored_counts"].items():
+            agg_counts[k] = agg_counts.get(k, 0) + n
+        agg_unknown.update(st["unknown_tokens"])
+        agg_mangled.extend(st["mangled_tokens"])
+        agg_leftover.update(st["leftover_placeholders"])
+        return restored
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {_restore_str(str(k)): _walk(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if isinstance(node, str):
+            return _restore_str(node)
+        return node
+
+    restored_obj = _walk(parsed)
+    out_text = json.dumps(restored_obj, ensure_ascii=False, indent=2) + "\n"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(out_text.encode("utf-8"))
+    return {
+        "restored_counts": agg_counts,
+        "unknown_tokens": sorted(agg_unknown),
+        "mangled_tokens": agg_mangled,
+        "leftover_placeholders": sorted(agg_leftover),
+    }
+
+
+def _split_env_rhs(rhs: str) -> Tuple[str, str, str]:
+    """Split a .env value right-hand side into (prefix_quote, inner_value, suffix_quote_and_comment)."""
+    stripped_r = rhs.rstrip()
+    trailing_ws = rhs[len(stripped_r):]
+    if len(stripped_r) >= 2 and stripped_r[0] in {"\"", "'"} and stripped_r[-1] == stripped_r[0]:
+        q = stripped_r[0]
+        return q, stripped_r[1:-1], q + trailing_ws
+    if " #" in rhs:
+        idx = rhs.index(" #")
+        return "", rhs[:idx], rhs[idx:]
+    return "", rhs, ""
+
+
+def audit_env_file(
+    src: Path,
+    vault: Optional[RedactionVault],
+    mode: str,
+    strict: bool,
+) -> Dict[str, Any]:
+    raw_bytes = src.read_bytes()
+    enc = detect_text_encoding(raw_bytes)
+    text = raw_bytes.decode(enc, errors="strict")
+    structured_hits: List[Tuple[str, str]] = []
+    for line in text.splitlines():
+        trimmed = line.strip()
+        if not trimmed or trimmed.startswith("#"):
+            continue
+        m = ENV_ASSIGN_RE.match(line)
+        if not m:
+            continue
+        key = m.group(2)
+        _, inner_val, _ = _split_env_rhs(m.group(4))
+        cat = classify_sensitive_field_name(key, mode=mode)
+        if cat is not None:
+            clean_val = inner_val.strip()
+            if clean_val and not PLACEHOLDER_RE.fullmatch(clean_val):
+                structured_hits.append((clean_val, cat))
+    base_audit = residual_audit_text(text, vault=vault, mode=mode, strict=strict)
+    return {"residual_audit": _merge_residual_audits([base_audit], structured_hits)}
+
+
+def redact_env_file(
+    src: Path,
+    dst: Path,
+    vault: RedactionVault,
+    mode: str,
+    strict: bool,
+) -> Dict[str, Any]:
+    raw_bytes = src.read_bytes()
+    enc = detect_text_encoding(raw_bytes)
+    text = raw_bytes.decode(enc, errors="strict")
+
+    # Pass 1: Pre-register structured .env values and free-text entities
+    for line in text.splitlines():
+        for literal in FUZZY_PLACEHOLDER_RE.finditer(line):
+            vault.get_or_create_token(literal.group(0), "LITERAL")
+        trimmed = line.strip()
+        if not trimmed or trimmed.startswith("#"):
+            continue
+        m = ENV_ASSIGN_RE.match(line)
+        if m:
+            cat = classify_sensitive_field_name(m.group(2), mode=mode)
+            _, inner_val, _ = _split_env_rhs(m.group(4))
+            if cat is not None and inner_val.strip() and not PLACEHOLDER_RE.fullmatch(inner_val.strip()):
+                vault.get_or_create_token(inner_val.strip(), cat)
+    for raw_val, cat in find_entities_in_text(text, mode=mode, strict=strict):
+        vault.get_or_create_token(raw_val, cat)
+
+    hit_totals: Dict[str, int] = {}
+    out_chunks: List[str] = []
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        eol = line[len(body):]
+        trimmed = body.strip()
+        m = ENV_ASSIGN_RE.match(body) if (trimmed and not trimmed.startswith("#")) else None
+        if m:
+            prefix, key, eq_sep, rhs = m.group(1), m.group(2), m.group(3), m.group(4)
+            cat = classify_sensitive_field_name(key, mode=mode)
+            q_open, inner_val, suffix_tail = _split_env_rhs(rhs)
+            if cat is not None and inner_val.strip():
+                red_inner = _redact_field_string(inner_val, cat, vault, hit_totals)
+            else:
+                red_inner, hits = apply_redaction_to_text(inner_val, vault, mode=mode, strict=strict)
+                for hk, hv in hits.items():
+                    hit_totals[hk] = hit_totals.get(hk, 0) + hv
+            if suffix_tail.startswith(" #"):
+                red_tail, thits = apply_redaction_to_text(suffix_tail, vault, mode=mode, strict=strict)
+                for hk, hv in thits.items():
+                    hit_totals[hk] = hit_totals.get(hk, 0) + hv
+                suffix_tail = red_tail
+            out_chunks.append(f"{prefix}{key}{eq_sep}{q_open}{red_inner}{suffix_tail}{eol}")
+        else:
+            red_body, hits = apply_redaction_to_text(body, vault, mode=mode, strict=strict)
+            for hk, hv in hits.items():
+                hit_totals[hk] = hit_totals.get(hk, 0) + hv
+            out_chunks.append(f"{red_body}{eol}")
+
+    out_text = "".join(out_chunks)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(out_text.encode("utf-8"))
+    audit_info = audit_env_file(dst, vault=vault, mode=mode, strict=strict)
+    return {
+        "encoding_detected": enc,
+        "output_encoding": "utf-8",
+        "hits": hit_totals,
+        "warnings": [],
+        "residual_audit": audit_info["residual_audit"],
     }
 
 
@@ -1020,8 +1567,8 @@ def redact_docx_file(
             )
             if is_target_xml:
                 xml_parts_processed.append(info.filename)
-                if low == "docprops/core.xml":
-                    # Scrub author metadata conservatively
+                if low == "docprops/core.xml" and mode != "secrets_only":
+                    # Scrub author metadata conservatively in PII mode
                     def _meta_transform(chunk: str) -> str:
                         if chunk.strip():
                             tok = vault.get_or_create_token(chunk.strip(), "PERSON")
@@ -1191,13 +1738,16 @@ def redact_xlsx_file(
                 zout.writestr(info, new_xml)
             elif low == "docprops/core.xml":
                 xml_parts_processed.append(info.filename)
-                def _meta_transform(chunk: str) -> str:
-                    if chunk.strip():
-                        tok = vault.get_or_create_token(chunk.strip(), "PERSON")
-                        hit_totals["METADATA"] = hit_totals.get("METADATA", 0) + 1
-                        return tok
-                    return chunk
-                new_xml, texts = _transform_xlsx_xml_bytes(raw, False, True, _meta_transform)
+                if mode != "secrets_only":
+                    def _meta_transform(chunk: str) -> str:
+                        if chunk.strip():
+                            tok = vault.get_or_create_token(chunk.strip(), "PERSON")
+                            hit_totals["METADATA"] = hit_totals.get("METADATA", 0) + 1
+                            return tok
+                        return chunk
+                    new_xml, texts = _transform_xlsx_xml_bytes(raw, False, True, _meta_transform)
+                else:
+                    new_xml, texts = _transform_xlsx_xml_bytes(raw, False, True, _transform)
                 all_redacted_text.extend(texts)
                 zout.writestr(info, new_xml)
             else:
@@ -1324,10 +1874,16 @@ def load_custom_rules(rules_path: Optional[str], cli_terms: Sequence[str]) -> Li
 
 
 def default_redacted_name(src: Path) -> str:
+    if src.suffix == "" and src.name.startswith("."):
+        return f"{src.name}.redacted"
     return f"{src.stem}.redacted{src.suffix}"
 
 
 def default_restored_name(src: Path) -> str:
+    if src.suffix.lower() == ".redacted" and src.stem.startswith("."):
+        return f"{src.stem}.restored"
+    if src.stem.lower() == ".redacted" and src.suffix:
+        return f".restored{src.suffix}"
     stem = src.stem
     if stem.endswith(".redacted"):
         stem = stem[: -len(".redacted")]
@@ -1371,13 +1927,18 @@ def _execute_redact_staged(
     except ValueError:
         pass
 
-    # Pass 1: Pre-seed entity vault from any CSV inputs so cross-file names/companies unify!
+    # Pass 1: Pre-seed entity vault from any CSV/JSON inputs so cross-file names/companies unify!
     csv_seeding_notes: Dict[str, List[str]] = {}
     for src in inputs:
-        if src.is_file() and src.suffix.lower() in CSV_EXTENSIONS:
-            _, seeded_cols = seed_vault_from_csv(src, vault)
+        if not src.is_file():
+            continue
+        src_ext = classify_file_extension(src)
+        if src_ext in CSV_EXTENSIONS:
+            _, seeded_cols = seed_vault_from_csv(src, vault, mode=mode)
             if seeded_cols:
                 csv_seeding_notes[src.name] = seeded_cols
+        elif src_ext in JSON_EXTENSIONS:
+            seed_vault_from_json(src, vault, mode=mode, strict=strict)
 
     results: List[Dict[str, Any]] = []
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1394,7 +1955,7 @@ def _execute_redact_staged(
             )
             continue
 
-        ext = src.suffix.lower()
+        ext = classify_file_extension(src)
         orig_sha = sha256_file(src)
 
         if ext in UNSUPPORTED_BINARY_EXTENSIONS:
@@ -1418,6 +1979,10 @@ def _execute_redact_staged(
 
         if ext in CSV_EXTENSIONS:
             detail = redact_csv_file(src, dst, vault, mode=mode, strict=strict)
+        elif ext in JSON_EXTENSIONS:
+            detail = redact_json_file(src, dst, vault, mode=mode, strict=strict)
+        elif ext in ENV_EXTENSIONS:
+            detail = redact_env_file(src, dst, vault, mode=mode, strict=strict)
         elif ext in DOCX_EXTENSIONS:
             detail = redact_docx_file(src, dst, vault, mode=mode, strict=strict)
         elif ext in XLSX_EXTENSIONS:
@@ -1509,8 +2074,15 @@ def _execute_redact_staged(
             rec["status"] = "UNVERIFIED"
             rec["reason_code"] = "SENSITIVE_FILENAME_RENAME_REQUIRED"
             continue
-        if emitted.suffix.lower() in DOCX_EXTENSIONS | XLSX_EXTENSIONS:
+        emitted_ext = classify_file_extension(emitted)
+        if emitted_ext in DOCX_EXTENSIONS | XLSX_EXTENSIONS:
             check = inspect_ooxml(emitted, vault, mode, strict)
+        elif emitted_ext in JSON_EXTENSIONS:
+            check = audit_json_file(emitted, vault, mode, strict)
+        elif emitted_ext in CSV_EXTENSIONS:
+            check = audit_csv_file(emitted, vault, mode, strict)
+        elif emitted_ext in ENV_EXTENSIONS:
+            check = audit_env_file(emitted, vault, mode, strict)
         else:
             check = {"residual_audit": residual_audit_text(emitted.read_text(encoding="utf-8"), vault, mode, strict)}
         if check.get("unverified") or not check["residual_audit"]["clean"]:
@@ -1583,7 +2155,7 @@ def _execute_restore_staged(
             )
             continue
 
-        ext = src.suffix.lower()
+        ext = classify_file_extension(src)
         dst = out_dir / default_restored_name(src)
         if dst.resolve() == src.resolve():
             raise ValueError(f"Refusing to overwrite input file: {src}")
@@ -1595,11 +2167,13 @@ def _execute_restore_staged(
                 continue
         if ext in CSV_EXTENSIONS:
             stats = restore_csv_file(src, dst, vault, fix_mangled=fix_mangled)
+        elif ext in JSON_EXTENSIONS:
+            stats = restore_json_file(src, dst, vault, fix_mangled=fix_mangled)
         elif ext in DOCX_EXTENSIONS:
             stats = restore_docx_file(src, dst, vault, fix_mangled=fix_mangled)
         elif ext in XLSX_EXTENSIONS:
             stats = restore_xlsx_file(src, dst, vault, fix_mangled=fix_mangled)
-        elif ext in TEXT_EXTENSIONS:
+        elif ext in TEXT_EXTENSIONS or ext in ENV_EXTENSIONS:
             stats = restore_text_file(src, dst, vault, fix_mangled=fix_mangled)
         else:
             results.append(
@@ -1608,6 +2182,18 @@ def _execute_restore_staged(
                     "status": "UNVERIFIED",
                     "reason_code": "UNSUPPORTED_RESTORE_FORMAT",
                     "reason": f"Format '{ext}' cannot be restored.",
+                }
+            )
+            continue
+
+        if stats.get("unverified"):
+            results.append(
+                {
+                    "input": str(src),
+                    "status": "UNVERIFIED",
+                    "reason_code": stats["reason_code"],
+                    "reason": stats.get("reason", stats["reason_code"]),
+                    "output": None,
                 }
             )
             continue
@@ -1826,7 +2412,7 @@ def execute_audit_files(
         if not src.is_file():
             results.append({"input": str(src), "status": "UNVERIFIED", "reason_code": "INPUT_NOT_FOUND"})
             continue
-        ext = src.suffix.lower()
+        ext = classify_file_extension(src)
         if ext in UNSUPPORTED_BINARY_EXTENSIONS:
             code, reason = UNSUPPORTED_BINARY_EXTENSIONS[ext]
             results.append({"input": str(src), "status": "UNVERIFIED", "reason_code": code, "reason": reason})
@@ -1840,7 +2426,25 @@ def execute_audit_files(
                 results.append({"input": str(src), "status": "UNVERIFIED", **info})
                 continue
             audit = info["residual_audit"]
-        elif ext in TEXT_EXTENSIONS or ext in CSV_EXTENSIONS:
+        elif ext in JSON_EXTENSIONS:
+            info = audit_json_file(src, vault, mode, strict)
+            if info.get("unverified"):
+                results.append({"input": str(src), "status": "UNVERIFIED", **info})
+                continue
+            audit = info["residual_audit"]
+        elif ext in CSV_EXTENSIONS:
+            info = audit_csv_file(src, vault, mode, strict)
+            if info.get("unverified"):
+                results.append({"input": str(src), "status": "UNVERIFIED", **info})
+                continue
+            audit = info["residual_audit"]
+        elif ext in ENV_EXTENSIONS:
+            info = audit_env_file(src, vault, mode, strict)
+            if info.get("unverified"):
+                results.append({"input": str(src), "status": "UNVERIFIED", **info})
+                continue
+            audit = info["residual_audit"]
+        elif ext in TEXT_EXTENSIONS:
             raw_bytes = src.read_bytes()
             enc = detect_text_encoding(raw_bytes)
             audit = residual_audit_text(raw_bytes.decode(enc, errors="strict"), vault=vault, mode=mode, strict=strict)
